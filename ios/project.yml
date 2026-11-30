@@ -1,0 +1,42 @@
+name: SStudioTV
+options:
+  bundleIdPrefix: dev.personal.tv
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+
+packages:
+  SStudioCore:
+    path: .
+
+targets:
+  SStudioTVApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: SStudioTVApp
+    dependencies:
+      - package: SStudioCore
+        product: SStudioCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.personal.tv.ios
+        PRODUCT_NAME: SStudioTV
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+    info:
+      path: SStudioTVApp/Info.plist
+      properties:
+        CFBundleDisplayName: SStudioTV
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        NSLocalNetworkUsageDescription: "用于自动发现并连接同一局域网内的 SStudioTV 电视进行投屏、遥控与观看记录同步。"
+        NSBonjourServices:
+          - _sstudiotv._tcp
+        NSCameraUsageDescription: "用于扫描电视屏幕上的配对二维码以快速连接 SStudioTV。"
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
