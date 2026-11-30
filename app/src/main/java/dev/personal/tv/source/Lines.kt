@@ -16,10 +16,12 @@ import dev.personal.tv.data.Title
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -99,7 +101,13 @@ object Lines {
         return if (s.lines.isEmpty() && !s.done) -1 else s.lines.size
     }
 
-    fun clear() = sets.clear()
+    private val jobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+
+    fun clear() {
+        jobs.values.forEach { it.cancel() }
+        jobs.clear()
+        sets.clear()
+    }
 
     /** 有没有联网。不看「已验证」：国内连不上谷歌的检测地址，验证永远不过 */
     fun online(ctx: Context): Boolean {
@@ -117,8 +125,8 @@ object Lines {
     val resolving get() = playing.value > 0
 
     suspend fun <T> yieldTo(block: suspend () -> T): T {
-        playing.value++
-        try { return block() } finally { playing.value-- }
+        playing.update { it + 1 }
+        try { return block() } finally { playing.update { (it - 1).coerceAtLeast(0) } }
     }
 
     /** 把已知能用的线路（冷启动续播取到的、界面选定的）放进线路集；已经有同 key 的不动。返回集里的那一条 */
@@ -138,10 +146,13 @@ object Lines {
             val keep = !s.done || (s.error == null && age < if (s.lines.isEmpty()) 5 * 60_000 else 30 * 60_000)
             if (!force && keep) return s
         }
+        jobs.remove(t.id)?.cancel()
         val set = LineSet(t.id, t.name)
         sets[t.id] = set
         val app = ctx.applicationContext
-        scope.launch { search(app, t, set) }
+        val j = scope.launch { search(app, t, set) }
+        jobs[t.id] = j
+        j.invokeOnCompletion { jobs.remove(t.id, j) }
         return set
     }
 

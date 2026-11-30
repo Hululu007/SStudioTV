@@ -29,6 +29,7 @@ object Parser {
         flag: String,
         p: PlayInfo,
         isVideo: ((String) -> Boolean)? = null,
+        allowWebSniff: Boolean = true,
         log: (String) -> Unit = {},
     ): Result? {
         if (!p.parse && !p.jx) return Result(p, "直链")
@@ -38,6 +39,11 @@ object Parser {
         val parses = cfg.parses.filter { it.accepts(flag) }
         val json = parses.filter { it.type == 1 }
         val web = parses.filter { it.type == 0 }
+
+        // 预缓存等后台场景不允许起 WebView 嗅探（防止播放硬解期间在低配盒子上 OOM/卡顿）
+        if (!allowWebSniff) {
+            return jsonParse(json, p.url, log)
+        }
 
         // 普通网页先自己嗅；VIP 网页（腾讯、爱奇艺…）自己嗅不到，直接上解析接口
         if (!vip) {

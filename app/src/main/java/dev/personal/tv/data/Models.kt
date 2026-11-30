@@ -38,6 +38,14 @@ data class Title(
 ) {
     val isEpisodic get() = dtype == "tv"
     val isVariety get() = kind == Kind.VARIETY
+
+    /** 防 Gson 反序列化残缺 JSON 留下 null 非空字段，污染片库导致界面渲染 NPE */
+    fun isValid(): Boolean {
+        @Suppress("SENSELESS_COMPARISON")
+        return id != null && id.isNotBlank() && name != null && name.isNotBlank() &&
+            region != null && kind != null && genres != null && cast != null &&
+            dtype != null && oneLiner != null && origName != null && desc != null && director != null
+    }
     /** 豆瓣上没有、只在片源里搜到的（见 [dev.personal.tv.source.SourceSearch]）：没有评分、人数、剧照 */
     val fromSource get() = id.startsWith(dev.personal.tv.source.SourceSearch.PREFIX)
     val scoreText get() = score?.let { "%.1f".format(it) }

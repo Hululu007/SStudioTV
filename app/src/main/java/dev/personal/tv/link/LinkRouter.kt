@@ -33,38 +33,52 @@ class LinkRouter(
     private val gson: Gson = Gson(),
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
-    private val failedPairs = ArrayDeque<Long>()
+    private val failedLock = Any()
+    private val failedByIp = HashMap<String, ArrayDeque<Long>>()
+    private val failedGlobal = ArrayDeque<Long>()
 
-    fun handle(method: String, rawUri: String, headers: Map<String, String>, body: String): HttpReply {
+    fun handle(
+        method: String,
+        rawUri: String,
+        headers: Map<String, String>,
+        body: String,
+        clientIp: String = "",
+    ): HttpReply {
         val m = method.uppercase()
         val path = rawUri.substringBefore('?').trimEnd('/').ifEmpty { "/" }
 
-        // CORS / 预检（便于局域网调试或浏览器工具）
         if (m == "OPTIONS") return HttpReply(204, "")
 
-        if (m == "GET" && path == "/api/v1/info") {
-            return json(200, host.deviceInfo())
-        }
-
-        if (m == "POST" && path == "/api/v1/pair") {
-            return handlePair(body)
-        }
-
-        // 其余 /api/v1/* 均需已配对的令牌
-        if (!path.startsWith("/api/v1/")) {
-            return json(404, ApiResult(false, error = "not_found"))
-        }
-        val token = extractToken(headers)
-        if (token.isNullOrEmpty() || !LinkQr.constantTimeEquals(token, host.currentAuthToken())) {
-            return json(401, ApiResult(false, error = "unauthorized"))
-        }
-
         return try {
+            if (m == "GET" && path == "/api/v1/info") {
+                val info = host.deviceInfo()
+                val nonce = extractQueryParam(rawUri, "nonce")?.takeIf { it.length in 8..128 }
+                val out = if (nonce != null) {
+                    info.copy(proof = LinkAuth.computeProof(host.currentAuthToken(), info.deviceId, nonce))
+                } else info
+                return json(200, out)
+            }
+
+            if (m == "POST" && path == "/api/v1/pair") {
+                return handlePair(body, clientIp.ifBlank { "default" })
+            }
+
+            // 其余 /api/v1/* 均需已配对的令牌
+            if (!path.startsWith("/api/v1/")) {
+                return json(404, ApiResult(false, error = "not_found"))
+            }
+            val token = extractToken(headers)
+            if (token.isNullOrEmpty() || !LinkQr.constantTimeEquals(token, host.currentAuthToken())) {
+                return json(401, ApiResult(false, error = "unauthorized"))
+            }
+
             when {
                 m == "GET" && path == "/api/v1/status" -> json(200, host.status())
                 m == "POST" && path == "/api/v1/cast" -> {
                     val req = parseBody<CastRequest>(body) ?: return json(400, ApiResult(false, error = "invalid_json"))
-                    if (req.titleId.isBlank() && req.title == null) {
+                    @Suppress("SENSELESS_COMPARISON")
+                    val tid = req.titleId.orEmpty()
+                    if (tid.isBlank() && req.title == null) {
                         return json(400, ApiResult(false, error = "missing_title_id"))
                     }
                     val res = host.cast(req)
@@ -72,7 +86,8 @@ class LinkRouter(
                 }
                 m == "POST" && path == "/api/v1/control" -> {
                     val req = parseBody<ControlRequest>(body) ?: return json(400, ApiResult(false, error = "invalid_json"))
-                    if (req.cmd.isBlank()) return json(400, ApiResult(false, error = "missing_cmd"))
+                    @Suppress("SENSELESS_COMPARISON")
+                    if (req.cmd.isNullOrBlank()) return json(400, ApiResult(false, error = "missing_cmd"))
                     val res = host.control(req)
                     json(if (res.ok) 200 else 400, res)
                 }
@@ -84,17 +99,20 @@ class LinkRouter(
                 m == "GET" && path == "/api/v1/sources" -> json(200, host.listSources())
                 m == "POST" && path == "/api/v1/sources/add" -> {
                     val req = parseBody<AddSourceRequest>(body) ?: return json(400, ApiResult(false, error = "invalid_json"))
-                    if (req.url.isBlank()) return json(400, ApiResult(false, error = "missing_url"))
+                    @Suppress("SENSELESS_COMPARISON")
+                    if (req.url.isNullOrBlank()) return json(400, ApiResult(false, error = "missing_url"))
                     json(200, host.addSource(req))
                 }
                 m == "POST" && path == "/api/v1/sources/select" -> {
                     val req = parseBody<SelectSourceRequest>(body) ?: return json(400, ApiResult(false, error = "invalid_json"))
-                    if (req.url.isBlank()) return json(400, ApiResult(false, error = "missing_url"))
+                    @Suppress("SENSELESS_COMPARISON")
+                    if (req.url.isNullOrBlank()) return json(400, ApiResult(false, error = "missing_url"))
                     json(200, host.selectSource(req.url))
                 }
                 m == "POST" && path == "/api/v1/sources/remove" -> {
                     val req = parseBody<RemoveSourceRequest>(body) ?: return json(400, ApiResult(false, error = "invalid_json"))
-                    if (req.url.isBlank()) return json(400, ApiResult(false, error = "missing_url"))
+                    @Suppress("SENSELESS_COMPARISON")
+                    if (req.url.isNullOrBlank()) return json(400, ApiResult(false, error = "missing_url"))
                     json(200, host.removeSource(req.url))
                 }
                 else -> json(404, ApiResult(false, error = "not_found"))
@@ -106,24 +124,36 @@ class LinkRouter(
         }
     }
 
-    private fun handlePair(body: String): HttpReply {
+    private fun handlePair(body: String, ipKey: String): HttpReply {
+        val req = parseBody<PairRequest>(body) ?: return json(400, ApiResult(false, error = "invalid_json"))
+        @Suppress("SENSELESS_COMPARISON")
+        val code = req.code.orEmpty().replace(" ", "").trim()
+        @Suppress("SENSELESS_COMPARISON")
+        val client = req.clientName.orEmpty().trim()
         val now = clock()
-        synchronized(failedPairs) {
-            while (failedPairs.isNotEmpty() && now - failedPairs.first() > 60_000L) {
-                failedPairs.removeFirst()
-            }
-            if (failedPairs.size >= 5) {
+        // 单把锁覆盖窗口清理、限流校验、比对与失败记账，避免并发突发请求绕过 5 次/分限制
+        val ok = synchronized(failedLock) {
+            while (failedGlobal.isNotEmpty() && now - failedGlobal.first() > 60_000L) failedGlobal.removeFirst()
+            val bucket = failedByIp.getOrPut(ipKey) { ArrayDeque() }
+            while (bucket.isNotEmpty() && now - bucket.first() > 60_000L) bucket.removeFirst()
+            if (bucket.size >= 5 || failedGlobal.size >= 20) {
                 return json(429, ApiResult(false, error = "配对码输错次数过多，请 1 分钟后再试"))
             }
+            val expected = host.currentPairCode()
+            val matched = code.isNotEmpty() && LinkQr.constantTimeEquals(code, expected)
+            if (!matched) {
+                bucket.addLast(now)
+                failedGlobal.addLast(now)
+                if (failedByIp.size > 64) {
+                    failedByIp.entries.removeIf { it.value.isEmpty() || now - it.value.last() > 60_000L }
+                }
+            }
+            matched
         }
-        val req = parseBody<PairRequest>(body) ?: return json(400, ApiResult(false, error = "invalid_json"))
-        val code = req.code.replace(" ", "").trim()
-        val expected = host.currentPairCode()
-        if (code.isEmpty() || !LinkQr.constantTimeEquals(code, expected)) {
-            synchronized(failedPairs) { failedPairs.addLast(now) }
+        if (!ok) {
             return json(403, ApiResult(false, error = "配对码不对"))
         }
-        host.onPaired(req.clientName.trim())
+        host.onPaired(client)
         val info = host.deviceInfo()
         return json(
             200,
@@ -135,6 +165,20 @@ class LinkRouter(
                 protocolVersion = info.protocolVersion,
             ),
         )
+    }
+
+    private fun extractQueryParam(rawUri: String, key: String): String? {
+        val qIdx = rawUri.indexOf('?')
+        if (qIdx < 0) return null
+        val q = rawUri.substring(qIdx + 1)
+        for (part in q.split('&')) {
+            val eq = part.indexOf('=')
+            if (eq > 0 && part.substring(0, eq) == key) {
+                val raw = part.substring(eq + 1)
+                return runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw).trim()
+            }
+        }
+        return null
     }
 
     private fun extractToken(headers: Map<String, String>): String? {

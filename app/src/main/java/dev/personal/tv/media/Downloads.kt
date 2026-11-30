@@ -117,20 +117,29 @@ object Downloads {
         app = ctx.applicationContext
     }
 
-    /** 第一次用（打开下载页、点下载、播放时查本地）才建，电视上不用下载就不碰 */
-    private var ticking = false
+    /** 第一次用（打开下载页、点下载、有离线文件时查本地）才建，电视上不用下载就不碰 */
+    private var tickJob: kotlinx.coroutines.Job? = null
 
     private fun ensure() {
+        val first = !inited
         manager
-        if (ticking) return
-        ticking = true
-        refresh()
-        // 下载中每秒刷新一下进度
-        scope.launch {
-            while (true) {
-                delay(1000)
-                if (downloads.any { it.state == Download.STATE_DOWNLOADING }) refresh()
+        if (first) refresh()
+    }
+
+    private fun syncTicker() {
+        val active = downloads.any { it.state == Download.STATE_DOWNLOADING }
+        if (active) {
+            if (tickJob?.isActive != true) {
+                tickJob = scope.launch {
+                    while (downloads.any { it.state == Download.STATE_DOWNLOADING }) {
+                        delay(1000)
+                        refresh()
+                    }
+                }
             }
+        } else {
+            tickJob?.cancel()
+            tickJob = null
         }
     }
 
@@ -155,6 +164,7 @@ object Downloads {
                 }.getOrDefault(emptyList())
             }
             downloads = list.sortedBy { it.startTimeMs }
+            syncTicker()
             // 片库里没有的（很久以前存的、被清掉了）补回去，离线时也能打开播放页
             list.forEach { d -> meta(d.request)?.title?.let { t -> if (Catalog.get(t.id) == null) Catalog.putSource(listOf(t)) } }
         }
@@ -170,6 +180,7 @@ object Downloads {
 
     /** 这部片已经下好的集（播放时用；在 IO 线程查，不依赖界面刷新） */
     suspend fun completed(titleId: String): List<Pair<Meta, Download>> = withContext(Dispatchers.IO) {
+        if (!inited && !MediaCache.hasDownloadData()) return@withContext emptyList()
         ensureOnMain()
         runCatching {
             manager.downloadIndex.getDownloads(Download.STATE_COMPLETED).use { c ->
@@ -209,8 +220,9 @@ object Downloads {
     /** 失败的重新解析一次 */
     fun retry(it: Item) {
         ensure()
+        retried.remove(it.id)
         val m = it.meta
-        if (it.download != null) DownloadService.sendRemoveDownload(app, DlService::class.java, it.id, false)
+        if (it.download != null) runCatching { DownloadService.sendRemoveDownload(app, DlService::class.java, it.id, false) }
         pending.removeAll { p -> p.id == it.id }
         pending += Item(it.id, m, null, "等待解析")
         scope.launch { resolveLock.withLock { drain() } }
@@ -255,7 +267,19 @@ object Downloads {
                 .setMimeType(when (fmt) { "hls" -> MimeTypes.APPLICATION_M3U8; "dash" -> MimeTypes.APPLICATION_MPD; else -> null })
                 .setData(gson.toJson(meta).toByteArray())
                 .build()
-            DownloadService.sendAddDownload(app, DlService::class.java, req, false)
+            val sent = runCatching {
+                DownloadService.sendAddDownload(app, DlService::class.java, req, /* foreground = */ true)
+            }.onFailure { e ->
+                Log.w(TAG, "sendAddDownload foreground failed, fallback", e)
+            }.isSuccess || runCatching {
+                DownloadService.sendAddDownload(app, DlService::class.java, req, false)
+            }.onFailure { e ->
+                Log.w(TAG, "sendAddDownload failed", e)
+            }.isSuccess
+            if (!sent) {
+                pending[idx] = Item(it.id, m, null, "启动后台下载失败，请回到前台重试")
+                continue
+            }
             pending.removeAt(idx)
             delay(300)
             refresh()
@@ -263,8 +287,9 @@ object Downloads {
     }
 
     fun remove(it: Item) {
+        retried.remove(it.id)
         pending.removeAll { p -> p.id == it.id }
-        if (it.download != null) DownloadService.sendRemoveDownload(app, DlService::class.java, it.id, false)
+        if (it.download != null) runCatching { DownloadService.sendRemoveDownload(app, DlService::class.java, it.id, false) }
     }
 
     fun removeTitle(titleId: String) = all().filter { it.meta.titleId == titleId }.forEach { remove(it) }

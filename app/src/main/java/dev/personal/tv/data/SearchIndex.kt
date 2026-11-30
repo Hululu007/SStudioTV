@@ -46,12 +46,14 @@ object SearchIndex {
     var progress by mutableStateOf<String?>(null)
         private set
 
-    /** 拉哪些：type, tags；每组翻到 500 部为止 */
-    private val QUERIES: List<Pair<String, String>> = buildList {
-        val years = listOf("2026", "2025", "2024", "2023", "2022", "2021", "2020", "2010年代", "2000年代", "90年代", "80年代")
+    /** 拉哪些：type, tags；每组翻到 500 部为止（动态覆盖到当前年份，不硬编码） */
+    internal fun buildQueries(currentYear: Int = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)): List<Pair<String, String>> = buildList {
+        val topYear = maxOf(currentYear, 2026)
+        val recentYears = (topYear downTo 2020).map { it.toString() }
+        val years = recentYears + listOf("2010年代", "2000年代", "90年代", "80年代")
         years.forEach { add("tv" to "电视剧,$it") }
         listOf("2010年代", "2000年代", "90年代").forEach { add("tv" to "电视剧,华语,$it") }
-        listOf("2026", "2025", "2024", "2023", "2020年代", "2010年代").forEach { add("tv" to "综艺,$it") }
+        ((topYear downTo maxOf(topYear - 3, 2023)).map { it.toString() } + listOf("2020年代", "2010年代")).forEach { add("tv" to "综艺,$it") }
         listOf("2020年代", "2010年代", "2000年代").forEach { add("tv" to "动画,$it") }
         add("tv" to "纪录片")
         (years + "70年代").forEach { add("movie" to "电影,$it") }
@@ -59,6 +61,8 @@ object SearchIndex {
         add("movie" to "电影,动画")
         add("movie" to "电影,纪录片")
     }
+
+    private val QUERIES: List<Pair<String, String>> by lazy { buildQueries() }
 
     fun init(ctx: Context) {
         file = File(ctx.filesDir, "search-index.json")
@@ -71,7 +75,8 @@ object SearchIndex {
                 }.onFailure { Log.w(TAG, "seed", it) }.getOrNull()
                 if (text != null) {
                     val s = gson.fromJson(text, Saved::class.java)
-                    entries = s.entries.orEmpty().filter { it.name != null && it.ini != null && it.genres != null }
+                    @Suppress("SENSELESS_COMPARISON")
+                    entries = s?.entries.orEmpty().filter { it != null && it.name != null && it.ini != null && it.genres != null }
                     entries.forEach { Pinyin.prime(it.name, it.ini) }
                     s.done?.let { doneQueries.addAll(it) }
                     builtAt = s.builtAt
@@ -110,7 +115,8 @@ object SearchIndex {
             if (ok) doneQueries += "$type:$tags"
             entries = byId.values.toList()
             withContext(Dispatchers.Main) { size = entries.size }
-            save()
+            // 每 6 组落盘一次，避免 47 次全量重写 + fsync 造成电视盒子闪存写放大
+            if ((i + 1) % 6 == 0) save()
         }
         if (doneQueries.size >= QUERIES.size) builtAt = System.currentTimeMillis()
         save()

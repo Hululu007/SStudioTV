@@ -44,11 +44,12 @@ class SpiderService : Service() {
                     // 插件给的「proxy://do=bili&…」是本地代理的简写（影视仓的约定），换成真的地址，不然播放器不认
                     if (method == "play" && "proxy://" in it) it.replace("proxy://", "http://127.0.0.1:${SpiderApi.port}/proxy?") else it
                 }
-                // 解析结果的格式各家不一样，出问题时要看原文
-                if (method == "play") Log.i(TAG, "play $api → ${r.take(800)}")
-                if (method == "detail") Log.d(TAG, "detail $api → ${r.take(1500)}")
+                // 仅在调试日志记录原文（且脱敏敏感头/查询参数），避免正式包 logcat 泄露网盘 Cookie 与鉴权 URL
+                if (method == "play") Log.d(TAG, "play $api → len=${r.length}")
+                if (method == "detail") Log.d(TAG, "detail $api → len=${r.length}")
                 if (r.length > BIG) {
-                    val f = File(cacheDir, "spider-out").apply { mkdirs() }.let { File(it, "${System.nanoTime()}.json") }
+                    val seq = spillSeq.incrementAndGet()
+                    val f = File(cacheDir, "spider-out").apply { mkdirs() }.let { File(it, "${System.nanoTime()}-$seq.json") }
                     f.writeText(r)
                     "F" + f.absolutePath
                 } else "0$r"
@@ -75,5 +76,6 @@ class SpiderService : Service() {
         private const val TAG = "SpiderService"
         /** binder 单次传输上限约 1MB（还和别的调用共享），大结果走文件 */
         private const val BIG = 256 * 1024
+        private val spillSeq = java.util.concurrent.atomic.AtomicLong(0L)
     }
 }

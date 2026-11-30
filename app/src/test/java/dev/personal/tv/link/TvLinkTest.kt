@@ -52,6 +52,12 @@ class TvLinkTest {
         assertNull(LinkQr.parseInput(""))
         assertNull(LinkQr.parseInput("192.168.1.1:99999"))
         assertNull(LinkQr.parseInput("not a valid host"))
+        // 拒绝 URL 注入字符
+        assertNull(LinkQr.parseInput("sstudiotv://pair?host=192.168.1.2@evil.com&port=9981&code=123456"))
+        assertNull(LinkQr.parseInput("sstudiotv://pair?host=192.168.1.2/evil&port=9981&code=123456"))
+        assertNull(LinkQr.parseInput("192.168.1.2@evil.com:9981"))
+        assertEquals("[fe80::1]", LinkAuth.formatHostForUrl("fe80::1"))
+        assertEquals("192.168.1.8", LinkAuth.formatHostForUrl("192.168.1.8"))
     }
 
     @Test fun syncProgressNewerWinsAndProtectsLocalLineMetadata() {
@@ -190,67 +196,68 @@ class TvLinkTest {
 
         val router = LinkRouter(fakeHost, gson) { now }
 
-        // 1. /info 无需鉴权
-        val infoReply = router.handle("GET", "/api/v1/info", emptyMap(), "")
+        // 1. /info 无需鉴权；带 nonce 时返回可验证的 HMAC 证明（防 mDNS 伪造劫持）
+        val infoReply = router.handle("GET", "/api/v1/info?nonce=abc1234567890", emptyMap(), "")
         assertEquals(200, infoReply.status)
-        assertEquals("客厅电视", gson.fromJson(infoReply.body, DeviceInfo::class.java).name)
+        val infoObj = gson.fromJson(infoReply.body, DeviceInfo::class.java)
+        assertEquals("客厅电视", infoObj.name)
+        assertTrue(LinkAuth.verifyProof("tok_secret_1234567890", "tv-01", "abc1234567890", infoObj.proof))
+        assertFalse(LinkAuth.verifyProof("wrong_token", "tv-01", "abc1234567890", infoObj.proof))
 
         // 2. 受保护接口无令牌返回 401
         assertEquals(401, router.handle("GET", "/api/v1/status", emptyMap(), "").status)
         assertEquals(401, router.handle("POST", "/api/v1/cast", mapOf("Authorization" to "Bearer wrong"), "{}").status)
 
-        // 3. 配对码输错 5 次触发 429 限流，过 61 秒恢复
-        repeat(5) {
-            val bad = router.handle("POST", "/api/v1/pair", emptyMap(), """{"code":"000000"}""")
+        // 3. 配对码输错 5 次触发按 IP 429 限流，不锁死另一台合法手机；过 61 秒恢复；畸形 null JSON 不崩溃
+        assertEquals(403, router.handle("POST", "/api/v1/pair", emptyMap(), """{"code":null,"clientName":null}""", clientIp = "192.168.1.50").status)
+        repeat(4) {
+            val bad = router.handle("POST", "/api/v1/pair", emptyMap(), """{"code":"000000"}""", clientIp = "192.168.1.50")
             assertEquals(403, bad.status)
         }
-        assertEquals(429, router.handle("POST", "/api/v1/pair", emptyMap(), """{"code":"482910"}""").status)
+        assertEquals(429, router.handle("POST", "/api/v1/pair", emptyMap(), """{"code":"482910"}""", clientIp = "192.168.1.50").status)
+        // 另一台设备（不同 IP）仍可正常配对
+        assertEquals(200, router.handle("POST", "/api/v1/pair", emptyMap(), """{"code":"482910","clientName":"iPhone"}""", clientIp = "192.168.1.51").status)
         now += 61_000L
 
         // 4. 正确配对（支持带空格）拿 token
-        val okPair = router.handle("POST", "/api/v1/pair", emptyMap(), """{"code":"482 910","clientName":"Pixel"}""")
+        val okPair = router.handle("POST", "/api/v1/pair", emptyMap(), """{"code":"482 910","clientName":"Pixel"}""", clientIp = "192.168.1.50")
         assertEquals(200, okPair.status)
         val token = gson.fromJson(okPair.body, PairResponse::class.java).token
         assertEquals("tok_secret_1234567890", token)
 
-        // 5. 真 NanoHTTPD + OkHttp 本地回环端到端测试
-        val server = object : NanoHTTPD("127.0.0.1", 0) {
-            override fun serve(session: IHTTPSession): Response {
-                val body = if (session.method == Method.POST) {
-                    val files = HashMap<String, String>()
-                    runCatching { session.parseBody(files) }
-                    files["postData"].orEmpty()
-                } else ""
-                val r = router.handle(session.method.name, session.uri, session.headers, body)
-                val st = when (r.status) {
-                    200 -> Response.Status.OK
-                    400 -> Response.Status.BAD_REQUEST
-                    401 -> Response.Status.UNAUTHORIZED
-                    403 -> Response.Status.FORBIDDEN
-                    404 -> Response.Status.NOT_FOUND
-                    else -> Response.Status.INTERNAL_ERROR
-                }
-                return newFixedLengthResponse(st, r.contentType, r.body)
-            }
-        }
+        // 5. 真 TvLinkServer.HttpServer + OkHttp 本地回环端到端测试（含无 charset 中文 UTF-8 与 413 限长）
+        val server = TvLinkServer.HttpServer("127.0.0.1", 0, router)
         server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true)
         try {
             val base = "http://127.0.0.1:${server.listeningPort}"
             val http = OkHttpClient()
             val jsonType = "application/json; charset=utf-8".toMediaType()
+            // 显式模拟不带 charset 的 RFC 8259 客户端（如 Swift URLSession / curl）
+            val bareJsonType = "application/json".toMediaType()
 
-            // Cast
+            // Cast（不带 charset 的中文 JSON 不应乱码）
             val castJson = gson.toJson(CastRequest(title = sampleTitle("201", "庆余年"), titleId = "201", ep = 7, posMs = 65_000L))
             http.newCall(
                 Request.Builder().url("$base/api/v1/cast")
                     .header("Authorization", "Bearer $token")
-                    .post(castJson.toRequestBody(jsonType)).build(),
+                    .post(castJson.toByteArray(Charsets.UTF_8).toRequestBody(bareJsonType)).build(),
             ).execute().use { resp ->
                 assertEquals(200, resp.code)
+                assertNull(resp.header("Access-Control-Allow-Origin"))
             }
             assertEquals(1, casted.size)
+            assertEquals("庆余年", casted[0].title?.name)
             assertEquals(7, casted[0].ep)
             assertEquals(65_000L, casted[0].posMs)
+
+            // 超大请求体直接 413 拒绝（未鉴权前即拦截，防 OOM）
+            val oversized = ByteArray(80 * 1024) { 'a'.code.toByte() }
+            http.newCall(
+                Request.Builder().url("$base/api/v1/pair")
+                    .post(oversized.toRequestBody(bareJsonType)).build(),
+            ).execute().use { resp ->
+                assertEquals(413, resp.code)
+            }
 
             // Control
             http.newCall(
@@ -276,5 +283,24 @@ class TvLinkTest {
         } finally {
             server.stop()
         }
+    }
+
+    @Test fun syncRejectsMalformedTitlesAndKeepsWishHiddenSymmetric() {
+        // Gson 反序列化缺必填字段的 Title 不会进入片库
+        val badPayload = gson.fromJson("""{"titles":[{"id":"999","name":"残缺片"}],"progress":[null],"wish":[null,"w1"],"hidden":["w1"],"wishOps":{"w1":{"present":true,"at":5000}},"hiddenOps":{"w1":{"present":true,"at":2000}}}""", SyncPayload::class.java)
+        val local = LinkSync.StoreSnapshot(
+            progress = emptyMap(),
+            wish = emptyList(),
+            wishOps = emptyMap(),
+            hidden = listOf("w1"),
+            hiddenOps = mapOf("w1" to SyncOp(true, 2000L)),
+            titles = emptyMap(),
+        )
+        val merged = LinkSync.merge(local, badPayload)
+        assertTrue(merged.titlesToUpsert.isEmpty())
+        // wish(5000) 比 hidden(2000) 更新：w1 留在 wish，并从 hidden 移除
+        assertEquals(listOf("w1"), merged.wish)
+        assertTrue(merged.hidden.isEmpty())
+        assertEquals(1, merged.wishAddedOrChanged)
     }
 }

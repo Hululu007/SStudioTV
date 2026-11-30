@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 及以下自动备份规则：排除局域网令牌、配对密钥与私有片源配置 -->
+<full-backup-content>
+    <exclude domain="file" path="lan-token" />
+    <exclude domain="file" path="link-auth.json" />
+    <exclude domain="file" path="last-crash.txt" />
+    <exclude domain="sharedpref" path="tv_link_client.xml" />
+    <exclude domain="sharedpref" path="sources.xml" />
+</full-backup-content>

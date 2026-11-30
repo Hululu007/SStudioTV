@@ -22,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -89,6 +90,8 @@ class Navigator {
         var current: Navigator? = null
     }
     val stack = mutableStateListOf<Route>(Route.Main)
+    /** 页面出栈或被替换时清理 SaveableStateHolder，避免远程 back / goHome / castPlay 泄漏状态 */
+    internal var onRouteRemoved: ((String) -> Unit)? = null
     var tab by mutableStateOf(Tab.HOME)
         private set
     private var seq = 0
@@ -125,6 +128,7 @@ class Navigator {
         val top = stack.lastOrNull()
         if (top is Route.Player) {
             memories.keys.filter { it.startsWith(top.key) }.forEach { memories.remove(it) }
+            onRouteRemoved?.invoke(top.key)
             stack[stack.lastIndex] = next
         } else {
             push(next)
@@ -162,6 +166,7 @@ class Navigator {
         if (stack.size <= 1) return null
         val gone = stack.removeAt(stack.lastIndex)
         memories.keys.filter { it.startsWith(gone.key) }.forEach { memories.remove(it) }
+        onRouteRemoved?.invoke(gone.key)
         // 回到的那一页：焦点放回离开时的位置
         val top = stack.last()
         val k = if (top == Route.Main) "main#${tab.name}" else top.key
@@ -218,27 +223,41 @@ val LocalNav = staticCompositionLocalOf<Navigator> { error("no navigator") }
 fun AppNav() {
     val nav = remember { Navigator().also { Navigator.current = it } }
     val holder = rememberSaveableStateHolder()
+    nav.onRouteRemoved = { holder.removeState(it) }
     CompositionLocalProvider(LocalNav provides nav) {
         BackHandler(enabled = nav.stack.size > 1) {
-            nav.back()?.let { holder.removeState(it.key) }
+            nav.back()
         }
         // Compose 1.7 在电视上默认用「居中跟随」滚动，这里统一换成「离边缘留白、不多滚」
         EdgeScroll(40.dp) { Box(Modifier.fillMaxSize()) {
-            Crossfade(targetState = nav.stack.last(), animationSpec = tween(220), label = "route") { r ->
-                holder.SaveableStateProvider(r.key) {
-                    when (r) {
-                        Route.Main -> MainScreen()
-                        Route.Search -> SearchScreen()
-                        is Route.Detail -> DetailScreen(r)
-                        is Route.Player -> PlayerScreen(r)
-                        Route.Lab -> SourceLab()
-                        Route.Settings -> SettingsScreen()
-                        Route.Sources -> SourcesScreen()
-                        Route.Pans -> PansScreen()
-                        Route.Downloads -> SettingsScreen() // 电视上不下载，没有入口
-                        Route.TvRemote -> SettingsScreen() // 遥控器界面仅手机端用
-                        is Route.LivePlay -> LivePlayer(r)
-                        is Route.LabPlay -> LabPlayer(r)
+            val current = nav.stack.last()
+            // 全屏播放页不走 Crossfade，防止投屏换片或退页时新旧两个 ExoPlayer 重叠 220ms 抢低配盒子的 4K 硬解实例
+            if (current is Route.Player || current is Route.LivePlay || current is Route.LabPlay) {
+                key(current.key) {
+                    holder.SaveableStateProvider(current.key) {
+                        when (current) {
+                            is Route.Player -> PlayerScreen(current)
+                            is Route.LivePlay -> LivePlayer(current)
+                            is Route.LabPlay -> LabPlayer(current)
+                            else -> {}
+                        }
+                    }
+                }
+            } else {
+                Crossfade(targetState = current, animationSpec = tween(220), label = "route") { r ->
+                    holder.SaveableStateProvider(r.key) {
+                        when (r) {
+                            Route.Main -> MainScreen()
+                            Route.Search -> SearchScreen()
+                            is Route.Detail -> DetailScreen(r)
+                            Route.Lab -> SourceLab()
+                            Route.Settings -> SettingsScreen()
+                            Route.Sources -> SourcesScreen()
+                            Route.Pans -> PansScreen()
+                            Route.Downloads -> SettingsScreen() // 电视上不下载，没有入口
+                            Route.TvRemote -> SettingsScreen() // 遥控器界面仅手机端用
+                            else -> {}
+                        }
                     }
                 }
             }

@@ -32,18 +32,27 @@ internal val appScope = CoroutineScope(
 )
 internal val gson = Gson()
 
+private val fileLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
 /**
  * 存一份 JSON 到 filesDir：先写临时文件、刷到盘上（fsync）再改名。
  * 电视棒靠电视 USB 供电，一关电视就断电；不刷盘的话改名可能先落盘、内容还没写进去。
+ * 按文件路径加锁，避免并发保存同时写同一个 .tmp 导致文件损坏。
  */
 internal fun saveJson(f: File, v: Any) {
-    val tmp = File(f.parentFile, f.name + ".tmp")
-    java.io.FileOutputStream(tmp).use { out ->
-        out.write(gson.toJson(v).toByteArray())
-        out.flush()
-        out.fd.sync()
+    val lock = fileLocks.computeIfAbsent(f.absolutePath) { Any() }
+    synchronized(lock) {
+        val tmp = File(f.parentFile, f.name + ".tmp")
+        java.io.FileOutputStream(tmp).use { out ->
+            out.write(gson.toJson(v).toByteArray(Charsets.UTF_8))
+            out.flush()
+            out.fd.sync()
+        }
+        if (!tmp.renameTo(f)) {
+            f.delete()
+            tmp.renameTo(f)
+        }
     }
-    tmp.renameTo(f)
 }
 
 /**
@@ -77,18 +86,15 @@ object Catalog {
             if (file.exists()) {
                 val s = gson.fromJson(file.readText(), Saved::class.java)
                 @Suppress("SENSELESS_COMPARISON")
-                s?.titles?.filter {
-                    it != null && it.id != null && it.name != null && it.region != null && it.kind != null &&
-                        it.genres != null && it.cast != null && it.dtype != null && it.oneLiner != null &&
-                        it.origName != null && it.desc != null && it.director != null
-                }?.forEach { titles[it.id] = it }
+                s?.titles?.filter { it != null && it.isValid() }?.forEach { titles[it.id] = it }
                 s?.hotTv?.filterNotNull()?.let { hotTv.addAll(it) }
                 s?.hotMovie?.filterNotNull()?.let { hotMovie.addAll(it) }
                 hotAt = s?.hotAt ?: 0L
             }
         }.onFailure { Log.w(TAG, "load", it) }
         appScope.launch {
-            snapshotFlow { titles.size to titles.values.count { it.full } + hotTv.size }.drop(1).debounce(2000).collect { save() }
+            snapshotFlow { Triple(titles.size, titles.values.count { it.full }, hotTv.size + hotMovie.size) }
+                .drop(1).debounce(2000).collect { save() }
         }
         appScope.launch {
             if (System.currentTimeMillis() - hotAt > 3600_000 || hotTv.isEmpty()) refreshHot()
@@ -191,13 +197,15 @@ object Catalog {
 
     // ---------------------------------------------------------------- 详情
 
-    private val detailLock = Mutex()
+    // 按片目 id 分锁：同一部片去重，但不同片目可并发拉详情，用户点进详情页不会被后台预取卡住
+    private val detailLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
 
     /** 补全详情（导演、简介、集数），已补全的直接返回；连载中的顺手在后台重拉一次集数 */
     suspend fun ensureFull(id: String): Title? {
         titles[id]?.takeIf { it.full }?.let { if (it.airing) appScope.launch { refreshAiring(id) }; return it }
         val t = titles[id] ?: return null
-        return detailLock.withLock {
+        val lock = detailLocks.computeIfAbsent(id) { Mutex() }
+        return lock.withLock {
             titles[id]?.takeIf { it.full }?.let { return@withLock it }
             runCatching { withContext(Dispatchers.IO) { Douban.detail(id, t.dtype) } }
                 .onFailure { Log.w(TAG, "detail $id", it) }
@@ -447,9 +455,13 @@ object Store {
         val progList = progress.values.sortedByDescending { it.lastWatched }
         val wishList = wish.toList()
         val ids = LinkedHashSet<String>()
-        progList.forEach { ids += it.titleId }
-        wishList.forEach { ids += it }
-        val titles = ids.take(maxTitles).mapNotNull { Catalog.get(it) }
+        // 为「想看」预留至少一半配额，避免观看记录超过 maxTitles 后想看片目元数据被挤掉
+        val wishReserve = minOf(wishList.size, maxTitles / 2)
+        val progBudget = (maxTitles - wishReserve).coerceAtLeast(0)
+        progList.take(progBudget).forEach { ids += it.titleId }
+        wishList.forEach { if (ids.size < maxTitles) ids += it }
+        progList.drop(progBudget).forEach { if (ids.size < maxTitles) ids += it.titleId }
+        val titles = ids.mapNotNull { Catalog.get(it) }
         return dev.personal.tv.link.SyncPayload(
             progress = progList.map { dev.personal.tv.link.LinkSync.sanitizeForWire(it) },
             wish = wishList,
@@ -462,7 +474,11 @@ object Store {
 
     /** 将局域网同步合并结果写回本机 Store 与 Catalog（需在主线程调用） */
     fun applySync(remote: dev.personal.tv.link.SyncPayload): dev.personal.tv.link.LinkSync.MergeResult {
-        val knownIds = (progress.keys + wish + remote.progress.map { it.titleId } + remote.wish).toSet()
+        @Suppress("SENSELESS_COMPARISON")
+        val remoteProgIds = remote.progress?.mapNotNull { it?.titleId }.orEmpty()
+        @Suppress("SENSELESS_COMPARISON")
+        val remoteWishIds = remote.wish?.filterNotNull().orEmpty()
+        val knownIds = (progress.keys + wish + remoteProgIds + remoteWishIds).toSet()
         val localTitles = HashMap<String, Title>()
         knownIds.forEach { id -> Catalog.get(id)?.let { localTitles[id] = it } }
         val snapshot = dev.personal.tv.link.LinkSync.StoreSnapshot(

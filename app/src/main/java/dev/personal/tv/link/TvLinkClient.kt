@@ -15,8 +15,10 @@ import com.google.gson.Gson
 import dev.personal.tv.data.Store
 import dev.personal.tv.data.Title
 import dev.personal.tv.source.Net
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -27,6 +29,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.URLEncoder
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
@@ -38,7 +44,7 @@ data class PairedTv(
     val token: String,
     val lastConnectedAt: Long = System.currentTimeMillis(),
 ) {
-    val baseUrl: String get() = "http://$host:$port"
+    val baseUrl: String get() = "http://${LinkAuth.formatHostForUrl(host)}:$port"
 }
 
 data class DiscoveredTv(
@@ -64,6 +70,7 @@ data class SyncSummary(
 object TvLinkClient {
     private const val TAG = "TvLinkClient"
     private val gson = Gson()
+    private val rng = SecureRandom()
     private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, e -> Log.w(TAG, "uncaught", e) },
@@ -113,8 +120,12 @@ object TvLinkClient {
         sp = prefs
         val raw = prefs.getString("paired", null)
         if (!raw.isNullOrBlank()) {
+            @Suppress("SENSELESS_COMPARISON")
             runCatching { gson.fromJson(raw, Array<PairedTv>::class.java).toList() }.getOrNull()
-                ?.filter { it.deviceId.isNotBlank() && it.host.isNotBlank() && it.token.isNotBlank() }
+                ?.filter {
+                    it != null && !it.deviceId.isNullOrBlank() && !it.host.isNullOrBlank() &&
+                        LinkAuth.isSafeHost(it.host) && it.port in 1..65535 && !it.token.isNullOrBlank()
+                }
                 ?.let { pairedTvs.addAll(it) }
         }
         activeId = prefs.getString("activeId", null)?.takeIf { id -> pairedTvs.any { it.deviceId == id } }
@@ -148,12 +159,14 @@ object TvLinkClient {
         savePaired()
     }
 
+    @Synchronized
     fun startDiscovery(ctx: Context) {
         if (discoveryListener != null) return
         val mgr = ctx.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {
-                scope.launch(Dispatchers.Main) { discovering = true }
+                val self = this
+                scope.launch(Dispatchers.Main) { if (discoveryListener === self) discovering = true }
             }
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
@@ -168,7 +181,8 @@ object TvLinkClient {
             }
 
             override fun onDiscoveryStopped(serviceType: String) {
-                scope.launch(Dispatchers.Main) { discovering = false }
+                val self = this
+                scope.launch(Dispatchers.Main) { if (discoveryListener === null || discoveryListener === self) discovering = false }
             }
 
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
@@ -187,10 +201,11 @@ object TvLinkClient {
         }.onFailure {
             Log.w(TAG, "discoverServices", it)
             discoveryListener = null
-            discovering = false
+            scope.launch(Dispatchers.Main) { discovering = false }
         }
     }
 
+    @Synchronized
     fun stopDiscovery() {
         val mgr = nsdManager
         val listener = discoveryListener
@@ -198,7 +213,10 @@ object TvLinkClient {
         if (mgr != null && listener != null) {
             runCatching { mgr.stopServiceDiscovery(listener) }
         }
-        scope.launch(Dispatchers.Main) { discovering = false }
+        scope.launch(Dispatchers.Main) {
+            discovering = false
+            discoveredTvs.clear()
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -217,18 +235,41 @@ object TvLinkClient {
                 }
             }
         } ?: return
-        val host = resolved.host?.hostAddress?.takeIf { it.isNotBlank() } ?: return
+        val addr = pickUsableAddress(resolved) ?: return
+        val host = addr.hostAddress?.substringBefore('%')?.takeIf { LinkAuth.isSafeHost(it) } ?: return
         val port = resolved.port.takeIf { it in 1..65535 } ?: return
-        val probed = runCatching { fetchInfo(host, port) }.getOrNull()
-        val devId = probed?.deviceId ?: resolved.attributes["id"]?.let { String(it) }
-        val name = probed?.name ?: resolved.attributes["name"]?.let { String(it) } ?: resolved.serviceName
-        val ver = probed?.version ?: resolved.attributes["ver"]?.let { String(it) }.orEmpty()
+        val attrId = resolved.attributes["id"]?.let { String(it, Charsets.UTF_8) }
+        val existingPaired = withContext(Dispatchers.Main) {
+            if (attrId != null) pairedTvs.firstOrNull { it.deviceId == attrId } else null
+        }
+        val nonce = if (existingPaired != null) randomNonce() else null
+        val probed = runCatching { fetchInfo(host, port, nonce) }.getOrNull()
+        val devId = probed?.deviceId?.takeIf { it.isNotBlank() } ?: attrId
+        val name = probed?.name?.takeIf { it.isNotBlank() } ?: resolved.attributes["name"]?.let { String(it, Charsets.UTF_8) } ?: resolved.serviceName
+        val ver = probed?.version ?: resolved.attributes["ver"]?.let { String(it, Charsets.UTF_8) }.orEmpty()
+        // 如果之前没拿到 attrId 但 probed 命了已配对设备且地址变更，补做一次 HMAC 挑战校验，绝不把 Bearer 令牌发给未证明身份的新主机
+        val matchedPaired = existingPaired ?: withContext(Dispatchers.Main) {
+            if (devId != null) pairedTvs.firstOrNull { it.deviceId == devId } else null
+        }
+        val verifiedOwner = if (matchedPaired != null && devId != null) {
+            if (matchedPaired.host == host && matchedPaired.port == port) {
+                probed != null
+            } else if (nonce != null && probed != null) {
+                LinkAuth.verifyProof(matchedPaired.token, devId, nonce, probed.proof)
+            } else {
+                val n2 = randomNonce()
+                val p2 = runCatching { fetchInfo(host, port, n2) }.getOrNull()
+                p2 != null && LinkAuth.verifyProof(matchedPaired.token, devId, n2, p2.proof)
+            }
+        } else false
+
+        if (probed == null && addr is Inet6Address) return
         val entry = DiscoveredTv(resolved.serviceName, devId, name, host, port, ver)
         withContext(Dispatchers.Main) {
             discoveredTvs.removeAll { (devId != null && it.deviceId == devId) || (it.host == host && it.port == port) }
             discoveredTvs.add(entry)
-            // 已配对电视换了局域网 IP：按 deviceId 自动刷新地址
-            if (devId != null) {
+            // 已配对电视 DHCP 换 IP：仅在通过 HMAC-SHA256 挑战证明持有同一令牌后才自动刷新地址
+            if (devId != null && verifiedOwner) {
                 val idx = pairedTvs.indexOfFirst { it.deviceId == devId }
                 if (idx >= 0) {
                     val old = pairedTvs[idx]
@@ -241,8 +282,34 @@ object TvLinkClient {
         }
     }
 
-    suspend fun fetchInfo(host: String, port: Int): DeviceInfo = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url("http://$host:$port/api/v1/info").get().build()
+    @Suppress("DEPRECATION")
+    private fun pickUsableAddress(resolved: NsdServiceInfo): java.net.InetAddress? {
+        if (Build.VERSION.SDK_INT >= 34) {
+            val all = resolved.hostAddresses
+            all.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }?.let { return it }
+            all.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }?.let { return it }
+        }
+        val h = resolved.host ?: return null
+        if (h is Inet6Address && h.isLinkLocalAddress) return null
+        return h
+    }
+
+    private fun randomNonce(): String {
+        val bytes = ByteArray(16)
+        rng.nextBytes(bytes)
+        val hex = "0123456789abcdef"
+        return buildString(32) {
+            for (b in bytes) {
+                val v = b.toInt() and 0xFF
+                append(hex[v ushr 4])
+                append(hex[v and 0x0F])
+            }
+        }
+    }
+
+    suspend fun fetchInfo(host: String, port: Int, nonce: String? = null): DeviceInfo = withContext(Dispatchers.IO) {
+        val q = nonce?.let { "?nonce=${URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
+        val req = Request.Builder().url("http://${LinkAuth.formatHostForUrl(host)}:$port/api/v1/info$q").get().build()
         fastHttp.newCall(req).execute().use { r ->
             val txt = r.body?.string().orEmpty()
             if (!r.isSuccessful) error(parseErr(txt) ?: "HTTP ${r.code}")
@@ -251,12 +318,13 @@ object TvLinkClient {
     }
 
     suspend fun pair(host: String, port: Int, code: String): Result<PairedTv> = runCatching {
+        require(LinkAuth.isSafeHost(host) && port in 1..65535) { "电视地址格式不对" }
         val cleanCode = code.replace(" ", "").trim()
         require(cleanCode.isNotEmpty()) { "请输入电视上显示的 6 位配对码" }
         val payload = gson.toJson(PairRequest(code = cleanCode, clientName = clientName()))
         val resp = withContext(Dispatchers.IO) {
             val req = Request.Builder()
-                .url("http://$host:$port/api/v1/pair")
+                .url("http://${LinkAuth.formatHostForUrl(host)}:$port/api/v1/pair")
                 .post(payload.toRequestBody(JSON_TYPE))
                 .build()
             fastHttp.newCall(req).execute().use { r ->
@@ -265,9 +333,12 @@ object TvLinkClient {
                 gson.fromJson(txt, PairResponse::class.java) ?: error("配对响应解析失败")
             }
         }
+        @Suppress("SENSELESS_COMPARISON")
+        if (resp.deviceId.isNullOrBlank() || resp.token.isNullOrBlank()) error("配对响应缺少设备标识或令牌")
+        @Suppress("SENSELESS_COMPARISON")
         val tv = PairedTv(
             deviceId = resp.deviceId,
-            name = resp.name.ifBlank { "SStudioTV" },
+            name = resp.name.orEmpty().ifBlank { "SStudioTV" },
             host = host,
             port = port,
             token = resp.token,
@@ -348,10 +419,12 @@ object TvLinkClient {
     suspend fun control(req: ControlRequest): Result<String> {
         val tv = activeTv ?: return Result.failure(IllegalStateException("还没有配对电视"))
         return runCatching {
-            val res = authedPost<ApiResult>(tv, "/api/v1/control", req)
+            val res = authedPost<ApiResult>(tv, "/api/v1/control", req, useLong = req.cmd == "search")
             if (!res.ok) error(res.error ?: "操作失败")
             withContext(Dispatchers.Main) { online = true }
             res.message.orEmpty()
+        }.onFailure { e ->
+            if (e is java.io.IOException) withContext(Dispatchers.Main) { online = false }
         }
     }
 
@@ -374,11 +447,13 @@ object TvLinkClient {
                 r
             }
             Result.success(SyncSummary(applied.progressUpdated, applied.wishAddedOrChanged))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             withContext(Dispatchers.Main) { online = false }
             Result.failure(e)
         } finally {
-            withContext(Dispatchers.Main) { syncing = false }
+            withContext(NonCancellable + Dispatchers.Main) { syncing = false }
         }
     }
 

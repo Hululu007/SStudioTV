@@ -33,6 +33,8 @@ data class DeviceInfo(
     val name: String,
     val version: String,
     val mode: String,
+    /** 可选的挑战-响应证明：HMAC-SHA256(token, "$deviceId:$nonce")，用于防 mDNS 伪造主机窃取令牌 */
+    val proof: String? = null,
 )
 
 data class PairRequest(
@@ -192,7 +194,7 @@ object LinkQr {
             }
             val host = params["host"]?.trim().orEmpty()
             val port = params["port"]?.toIntOrNull() ?: LinkProtocol.DEFAULT_PORT
-            if (host.isEmpty() || port !in 1..65535) return null
+            if (!LinkAuth.isSafeHost(host) || port !in 1..65535) return null
             return PairTarget(
                 host = host,
                 port = port,
@@ -211,7 +213,7 @@ object LinkQr {
         } else {
             stripped to LinkProtocol.DEFAULT_PORT
         }
-        if (host.isEmpty() || host.any { it.isWhitespace() } || port !in 1..65535) return null
+        if (!LinkAuth.isSafeHost(host) || port !in 1..65535) return null
         return PairTarget(host = host, port = port)
     }
 
@@ -221,6 +223,41 @@ object LinkQr {
         for (i in a.indices) diff = diff or (a[i].code xor b[i].code)
         return diff == 0
     }
+}
+
+/** 局域网联动安全与地址工具（HMAC 身份证明、主机校验、IPv6 格式化） */
+object LinkAuth {
+    private val HEX = "0123456789abcdef".toCharArray()
+
+    fun computeProof(token: String, deviceId: String, nonce: String): String {
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec(token.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        val bytes = mac.doFinal("$deviceId:$nonce".toByteArray(Charsets.UTF_8))
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = HEX[v ushr 4]
+            out[i * 2 + 1] = HEX[v and 0x0F]
+        }
+        return String(out)
+    }
+
+    fun verifyProof(token: String, deviceId: String, nonce: String, proof: String?): Boolean {
+        if (proof.isNullOrEmpty() || token.isEmpty() || deviceId.isEmpty() || nonce.isEmpty()) return false
+        val expected = computeProof(token, deviceId, nonce)
+        return LinkQr.constantTimeEquals(expected, proof.lowercase())
+    }
+
+    /** 校验主机名 / IP，防 URL 注入字符（@ / ? # 空白等） */
+    fun isSafeHost(host: String): Boolean {
+        if (host.isEmpty() || host.length > 253) return false
+        return host.all { ch ->
+            ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '.' || ch == '-' || ch == ':'
+        }
+    }
+
+    fun formatHostForUrl(host: String): String =
+        if (':' in host && !host.startsWith('[')) "[$host]" else host
 }
 
 /**
@@ -256,9 +293,11 @@ object LinkSync {
     fun merge(local: StoreSnapshot, remote: SyncPayload): MergeResult {
         val mergedTitles = HashMap(local.titles)
         val toUpsert = ArrayList<Title>()
-        for (t in remote.titles) {
+        @Suppress("SENSELESS_COMPARISON")
+        val remoteTitles = remote.titles ?: emptyList()
+        for (t in remoteTitles) {
             @Suppress("SENSELESS_COMPARISON")
-            if (t == null || t.id == null || t.name == null) continue
+            if (t == null || !t.isValid()) continue
             val old = mergedTitles[t.id]
             val next = when {
                 old == null -> t
@@ -267,7 +306,7 @@ object LinkSync {
                     ratingCount = maxOf(t.ratingCount, old.ratingCount),
                     poster = old.poster ?: t.poster,
                 ).withEpsFrom(t)
-                else -> t.copy(poster = t.poster ?: old.poster)
+                else -> t.copy(poster = t.poster ?: old.poster).withEpsFrom(old)
             }
             if (old == null || next != old) {
                 mergedTitles[t.id] = next
@@ -278,9 +317,11 @@ object LinkSync {
         // 1. 合并观看进度
         val mergedProgress = HashMap(local.progress)
         var progressUpdated = 0
-        for (rp in remote.progress) {
+        @Suppress("SENSELESS_COMPARISON")
+        val remoteProgress = remote.progress ?: emptyList()
+        for (rp in remoteProgress) {
             @Suppress("SENSELESS_COMPARISON")
-            if (rp == null || rp.titleId == null) continue
+            if (rp == null || rp.titleId == null || rp.titleId.isBlank()) continue
             val lp = mergedProgress[rp.titleId]
             if (lp == null) {
                 mergedProgress[rp.titleId] = sanitizeForWire(rp)
@@ -298,33 +339,55 @@ object LinkSync {
         }
 
         // 2. 合并想看
-        val (mergedWish, mergedWishOps, wishChanged) = mergeList(
+        @Suppress("SENSELESS_COMPARISON")
+        val remoteWish = (remote.wish ?: emptyList()).filterNotNull()
+        @Suppress("SENSELESS_COMPARISON")
+        val remoteWishOps = (remote.wishOps ?: emptyMap()).filter { it.key != null && it.value != null }
+        val (mergedWish, rawWishOps) = mergeList(
             localList = local.wish,
             localOps = local.wishOps,
-            remoteList = remote.wish,
-            remoteOps = remote.wishOps,
+            remoteList = remoteWish,
+            remoteOps = remoteWishOps,
         )
 
         // 3. 合并「不感兴趣」
-        val (mergedHidden, mergedHiddenOps, _) = mergeList(
+        @Suppress("SENSELESS_COMPARISON")
+        val remoteHidden = (remote.hidden ?: emptyList()).filterNotNull()
+        @Suppress("SENSELESS_COMPARISON")
+        val remoteHiddenOps = (remote.hiddenOps ?: emptyMap()).filter { it.key != null && it.value != null }
+        val (mergedHidden, rawHiddenOps) = mergeList(
             localList = local.hidden,
             localOps = local.hiddenOps,
-            remoteList = remote.hidden,
-            remoteOps = remote.hiddenOps,
+            remoteList = remoteHidden,
+            remoteOps = remoteHiddenOps,
         )
 
-        // 若某片在「不感兴趣」的时间更新于「想看」，保持互斥
+        // 保持「想看」与「不感兴趣」双向互斥：时间戳较新者胜出，并同步修正操作表
+        val mergedWishOps = HashMap(rawWishOps)
+        val mergedHiddenOps = HashMap(rawHiddenOps)
         val finalWish = mergedWish.filter { id ->
             val h = mergedHiddenOps[id]
             val w = mergedWishOps[id]
-            !(h != null && h.present && (w == null || h.at > w.at))
+            val hiddenWins = h != null && h.present && (w == null || h.at >= w.at)
+            if (hiddenWins) mergedWishOps[id] = SyncOp(present = false, at = h!!.at)
+            !hiddenWins
         }
+        val finalHidden = mergedHidden.filter { id ->
+            val h = mergedHiddenOps[id]
+            val w = mergedWishOps[id]
+            val wishWins = w != null && w.present && (h == null || w.at > h.at)
+            if (wishWins) mergedHiddenOps[id] = SyncOp(present = false, at = w!!.at)
+            !wishWins
+        }
+        val localWishSet = local.wish.toHashSet()
+        val finalWishSet = finalWish.toHashSet()
+        val wishChanged = (localWishSet - finalWishSet).size + (finalWishSet - localWishSet).size
 
         return MergeResult(
             progress = mergedProgress,
             wish = finalWish,
             wishOps = mergedWishOps,
-            hidden = mergedHidden,
+            hidden = finalHidden,
             hiddenOps = mergedHiddenOps,
             titlesToUpsert = toUpsert,
             progressUpdated = progressUpdated,
@@ -337,7 +400,7 @@ object LinkSync {
         localOps: Map<String, SyncOp>,
         remoteList: List<String>,
         remoteOps: Map<String, SyncOp>,
-    ): Triple<List<String>, Map<String, SyncOp>, Int> {
+    ): Pair<List<String>, Map<String, SyncOp>> {
         val lOps = HashMap<String, SyncOp>(localOps)
         localList.forEach { id -> lOps.putIfAbsent(id, SyncOp(present = true, at = 1L)) }
 
@@ -351,7 +414,6 @@ object LinkSync {
         allIds.addAll(rOps.keys)
 
         val mergedOps = HashMap<String, SyncOp>()
-        var changed = 0
         for (id in allIds) {
             val lo = lOps[id]
             val ro = rOps[id]
@@ -364,8 +426,6 @@ object LinkSync {
                 else -> if (lo.present || ro.present) SyncOp(true, lo.at) else lo
             }
             mergedOps[id] = chosen
-            val wasPresent = id in localList
-            if (chosen.present != wasPresent) changed++
         }
 
         val orderIndex = HashMap<String, Int>()
@@ -377,6 +437,6 @@ object LinkSync {
             .sortedWith(compareByDescending<Map.Entry<String, SyncOp>> { it.value.at }.thenBy { orderIndex[it.key] ?: Int.MAX_VALUE })
             .map { it.key }
 
-        return Triple(presentList, mergedOps, changed)
+        return presentList to mergedOps
     }
 }

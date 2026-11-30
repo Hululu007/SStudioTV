@@ -29,7 +29,7 @@ object Sources {
         private set
     var url by mutableStateOf<String?>(null)
         private set
-    private var cfg: TvConfig? = null
+    @Volatile private var cfg: TvConfig? = null
     private val lock = Mutex()
 
     val empty get() = url == null
@@ -67,7 +67,10 @@ object Sources {
 
     suspend fun config(): TvConfig = lock.withLock {
         val u = url ?: error("还没有片源：到「设置 → 片源」里添加一个影视仓配置地址")
-        cfg?.takeIf { it.url == u } ?: withContext(Dispatchers.IO) { ConfigLoader.load(u) }.also { cfg = it }
+        cfg?.takeIf { it.url == u } ?: withContext(Dispatchers.IO) { ConfigLoader.load(u) }.also { loaded ->
+            // 加载期间如果用户已经切了别的片源，不要用旧配置覆盖 cfg
+            if (url == u) cfg = loaded
+        }
     }
 
     /** 搜索、找线路、播放用：当前片源 + 其它片源里的采集站（设置里能关） */
@@ -113,11 +116,13 @@ object Sources {
                 listOf(Entry(name?.takeIf { it.isNotBlank() } ?: defaultName(u), u))
             }
         }
-        val fresh = added.filter { e -> list.none { it.url == e.url } }
-        list.addAll(fresh)
-        save()
-        Log.i(TAG, "added ${fresh.size} from $u")
-        if (url == null) (fresh.firstOrNull() ?: added.firstOrNull())?.let { select(it) }
+        withContext(Dispatchers.Main) {
+            val fresh = added.filter { e -> list.none { it.url == e.url } }
+            list.addAll(fresh)
+            save()
+            Log.i(TAG, "added ${fresh.size} from $u")
+            if (url == null) (fresh.firstOrNull() ?: added.firstOrNull())?.let { select(it) }
+        }
         return added
     }
 

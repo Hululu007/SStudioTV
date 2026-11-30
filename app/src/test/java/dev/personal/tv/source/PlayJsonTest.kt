@@ -42,4 +42,23 @@ class PlayJsonTest {
     @Test fun nonJsonKeepsOldBehaviour() {
         assertEquals("https://x/1", VodJson.play("not json", "https://x/1").url)
     }
+
+    @Test fun formatOfDetectsHtmlErrorPageAndHls() {
+        val server = object : fi.iki.elonen.NanoHTTPD("127.0.0.1", 0) {
+            override fun serve(session: IHTTPSession): Response = when (session.uri) {
+                "/err" -> newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", "<!DOCTYPE html><html><body>403</body></html>")
+                "/hls" -> newFixedLengthResponse(Response.Status.OK, "application/octet-stream", "#EXTM3U\n#EXT-X-VERSION:3\n")
+                else -> newFixedLengthResponse(Response.Status.OK, "video/mp4", "ftypisom")
+            }
+        }
+        server.start(fi.iki.elonen.NanoHTTPD.SOCKET_READ_TIMEOUT, true)
+        try {
+            val base = "http://127.0.0.1:${server.listeningPort}"
+            assertEquals("html", dev.personal.tv.ui.screens.PlaySession.formatOf(PlayInfo("$base/err", emptyMap(), false, false)))
+            assertEquals("hls", dev.personal.tv.ui.screens.PlaySession.formatOf(PlayInfo("$base/hls", emptyMap(), false, false)))
+            assertEquals(null, dev.personal.tv.ui.screens.PlaySession.formatOf(PlayInfo("$base/video", emptyMap(), false, false)))
+        } finally {
+            server.stop()
+        }
+    }
 }

@@ -71,6 +71,8 @@ object Sniffer {
                         domStorageEnabled = true
                         mediaPlaybackRequiresUserGesture = false
                         blockNetworkImage = true
+                        allowFileAccess = false
+                        allowContentAccess = false
                         userAgentString = ua
                         mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     }
@@ -83,12 +85,16 @@ object Sniffer {
                         }
 
                         override fun shouldInterceptRequest(view: WebView, req: WebResourceRequest): WebResourceResponse? {
+                            if (done.get()) {
+                                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                            }
                             val url = req.url.toString()
                             val host = req.url.host.orEmpty()
                             if (ads.any { it.isNotBlank() && (host == it || host.endsWith(".$it")) }) {
                                 return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                             }
-                            if (url != pageUrl && (isMedia(url) || isVideo?.invoke(url) == true)) {
+                            val matched = url != pageUrl && (isMedia(url) || (!notMedia.containsMatchIn(url) && isVideo?.invoke(url) == true))
+                            if (matched) {
                                 val h = LinkedHashMap<String, String>()
                                 req.requestHeaders.forEach { (k, v) -> if (!k.equals("Range", true)) h[k] = v }
                                 if (h.keys.none { it.equals("User-Agent", true) }) h["User-Agent"] = ua
@@ -96,6 +102,8 @@ object Sniffer {
                                 runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()?.let { h["Cookie"] = it }
                                 Log.i(TAG, "hit $url  ←  $pageUrl")
                                 finish(PlayInfo(url, h, parse = false, jx = false))
+                                // 立刻返回空响应阻断 WebView 自己继续拉视频流，避免和 ExoPlayer 抢带宽
+                                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                             }
                             return null
                         }

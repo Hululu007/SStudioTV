@@ -46,11 +46,23 @@ object MediaCache {
         else if (hungry.remove(who)) priority.remove(C.PRIORITY_PLAYBACK)
     }
 
-    /** 播放缓存上限：剩余空间的三分之一，300 MB ~ 3 GB（电视盒子空间小） */
-    private fun playCap(): Long = (app.cacheDir.usableSpace / 3).coerceIn(300L shl 20, 3L shl 30)
+    /** 播放缓存上限：剩余空间的三分之一，低空间设备不强设 300 MB 下限，上限 3 GB */
+    private fun playCap(): Long {
+        val free = app.cacheDir.usableSpace.coerceAtLeast(0L)
+        val third = free / 3
+        val cap = 3L shl 30
+        val floor = minOf(300L shl 20, free / 2)
+        return third.coerceIn(floor, cap).coerceAtLeast(32L shl 20)
+    }
 
     /** 下载放在 App 自己的外部目录（不用存储权限，卸载时一起删）；没有就放内部 */
-    private fun downloadDir(): File = File(app.getExternalFilesDir(null) ?: app.filesDir, "downloads")
+    internal fun downloadDir(): File = File(app.getExternalFilesDir(null) ?: app.filesDir, "downloads")
+
+    /** 是否已有离线下载数据（电视端未用过下载时避免无谓初始化 DownloadManager） */
+    fun hasDownloadData(): Boolean {
+        val dir = downloadDir()
+        return dir.isDirectory && (dir.list()?.isNotEmpty() == true)
+    }
 
     /** 下载占了多少空间 */
     fun downloadBytes(): Long = runCatching { downloads.cacheSpace }.getOrDefault(0L)

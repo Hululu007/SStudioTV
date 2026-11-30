@@ -77,26 +77,38 @@ enum class PTab(val label: String, val icon: ImageVector) {
 fun PhoneApp() {
     val nav = remember { Navigator().also { Navigator.current = it } }
     val holder = rememberSaveableStateHolder()
+    nav.onRouteRemoved = { holder.removeState(it) }
     var tab by rememberSaveable { mutableStateOf(PTab.HOME) }
     CompositionLocalProvider(LocalNav provides nav) {
-        BackHandler(enabled = nav.stack.size > 1) { nav.back()?.let { holder.removeState(it.key) } }
+        BackHandler(enabled = nav.stack.size > 1) { nav.back() }
         // 主页面上按返回：不在首页先回首页
         BackHandler(enabled = nav.stack.size == 1 && tab != PTab.HOME) { tab = PTab.HOME }
         Box(Modifier.fillMaxSize()) {
-            Crossfade(targetState = nav.stack.last(), animationSpec = tween(180), label = "route") { r ->
-                holder.SaveableStateProvider(r.key) {
-                    when (r) {
-                        Route.Main -> PhoneMain(tab) { tab = it }
-                        Route.Search -> PhoneSearch()
-                        is Route.Detail -> PhoneDetail(r)
-                        is Route.Player -> PhonePlayer(r)
-                        Route.Sources -> PhoneSources()
-                        Route.Pans -> PhonePans()
-                        Route.Downloads -> PhoneDownloads()
-                        Route.TvRemote -> PhoneTvRemote()
-                        Route.Settings -> SubPage("设置") { PhoneMine(header = false) }
-                        is Route.LivePlay -> PhoneLivePlayer(r)
-                        else -> SubPage("手机版没有这一页") { Empty("这一页只有电视界面有", "到「我的 → 界面」切换成电视界面再用") }
+            val current = nav.stack.last()
+            if (current is Route.Player || current is Route.LivePlay) {
+                androidx.compose.runtime.key(current.key) {
+                    holder.SaveableStateProvider(current.key) {
+                        when (current) {
+                            is Route.Player -> PhonePlayer(current)
+                            is Route.LivePlay -> PhoneLivePlayer(current)
+                            else -> {}
+                        }
+                    }
+                }
+            } else {
+                Crossfade(targetState = current, animationSpec = tween(180), label = "route") { r ->
+                    holder.SaveableStateProvider(r.key) {
+                        when (r) {
+                            Route.Main -> PhoneMain(tab) { tab = it }
+                            Route.Search -> PhoneSearch()
+                            is Route.Detail -> PhoneDetail(r)
+                            Route.Sources -> PhoneSources()
+                            Route.Pans -> PhonePans()
+                            Route.Downloads -> PhoneDownloads()
+                            Route.TvRemote -> PhoneTvRemote()
+                            Route.Settings -> SubPage("设置") { PhoneMine(header = false) }
+                            else -> SubPage("手机版没有这一页") { Empty("这一页只有电视界面有", "到「我的 → 界面」切换成电视界面再用") }
+                        }
                     }
                 }
             }

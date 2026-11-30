@@ -8,6 +8,8 @@ import java.io.File
  * 手机扫码打开插件配置中心时要带上它，局域网里别人猜不到地址就碰不到插件的网盘 Cookie。
  */
 object LanToken {
+    private const val ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+    private val rng = java.security.SecureRandom()
     @Volatile private var cached: String? = null
 
     fun get(ctx: Context): String {
@@ -16,7 +18,7 @@ object LanToken {
             cached?.let { return it }
             val f = File(ctx.applicationContext.filesDir, "lan-token")
             val t = runCatching { f.readText().trim() }.getOrNull()?.takeIf { it.length >= 8 }
-                ?: (1..12).map { "abcdefghjkmnpqrstuvwxyz23456789".random() }.joinToString("").also { n ->
+                ?: buildString(16) { repeat(16) { append(ALPHABET[rng.nextInt(ALPHABET.length)]) } }.also { n ->
                     runCatching { File(f.parentFile, "lan-token.tmp").apply { writeText(n) }.renameTo(f) }
                 }
             cached = t

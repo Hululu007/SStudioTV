@@ -32,7 +32,7 @@ class LocalServer private constructor(port: Int) : NanoHTTPD(null, port) {
     }
 
     private fun isLocal(ip: String?): Boolean =
-        ip == null || runCatching { java.net.InetAddress.getByName(ip).isLoopbackAddress }.getOrDefault(false)
+        !ip.isNullOrBlank() && runCatching { java.net.InetAddress.getByName(ip).isLoopbackAddress }.getOrDefault(false)
 
     private fun proxy(params: Map<String, String>): Response {
         val r = runCatching { JarLoader.proxy(params) }

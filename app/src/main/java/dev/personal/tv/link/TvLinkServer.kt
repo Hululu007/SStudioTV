@@ -52,7 +52,12 @@ object TvLinkServer {
     )
 
     private var appCtx: Context? = null
-    private var auth: AuthConfig? = null
+    @Volatile private var auth: AuthConfig? = null
+    @Volatile private var isRunningFlag = false
+    @Volatile private var boundHost: String? = null
+    @Volatile private var boundPort: Int = 0
+    @Volatile private var lastStartError: String? = null
+    @Volatile private var mdnsRegistered = false
     private var server: HttpServer? = null
     private var nsdManager: NsdManager? = null
     private var nsdListener: NsdManager.RegistrationListener? = null
@@ -72,6 +77,8 @@ object TvLinkServer {
         private set
     var lastEvent by mutableStateOf<String?>(null)
         private set
+    var startError by mutableStateOf<String?>(null)
+        private set
 
     val address: String? get() = host?.let { h -> if (port > 0) "$h:$port" else null }
 
@@ -85,22 +92,38 @@ object TvLinkServer {
         val cfg = loadOrCreateAuth(c)
         val ip = Remote.lanIp()
         if (server != null) {
-            if (ip != null && ip != host) updateUiState(true, ip, port, cfg)
+            lastStartError = null
+            if (ip != null && ip != boundHost) {
+                boundHost = ip
+                updateUiState(true, ip, boundPort, cfg, null)
+            }
+            if (!mdnsRegistered && boundPort > 0) registerMdns(c, cfg, boundPort)
             return true
         }
+        lastStartError = null
+        scope.launch { startError = null }
         val r = LinkRouter(AndroidLinkHost(c), gson)
         router = r
         for (p in LinkProtocol.PORT_RANGE) {
-            val s = HttpServer(p, r)
+            val s = HttpServer(null, p, r)
             if (runCatching { s.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true) }.isSuccess) {
                 server = s
-                updateUiState(true, ip ?: "0.0.0.0", p, cfg)
+                isRunningFlag = true
+                boundHost = ip
+                boundPort = p
+                lastStartError = null
+                updateUiState(true, ip ?: "0.0.0.0", p, cfg, null)
                 registerMdns(c, cfg, p)
                 Log.i(TAG, "listening ${ip ?: "0.0.0.0"}:$p id=${cfg.deviceId}")
                 return true
             }
         }
-        updateUiState(false, null, 0, cfg)
+        isRunningFlag = false
+        boundHost = null
+        boundPort = 0
+        val err = "端口 ${LinkProtocol.PORT_RANGE.first}–${LinkProtocol.PORT_RANGE.last} 均被占用，服务启动失败"
+        lastStartError = err
+        updateUiState(false, null, 0, cfg, err)
         Log.w(TAG, "failed to bind any port in ${LinkProtocol.PORT_RANGE}")
         return false
     }
@@ -111,12 +134,17 @@ object TvLinkServer {
         runCatching { server?.stop() }
         server = null
         router = null
+        isRunningFlag = false
+        boundHost = null
+        boundPort = 0
+        lastStartError = null
         val cfg = auth
         scope.launch {
             running = false
             host = null
             port = 0
             qrUri = null
+            startError = null
             if (cfg != null) {
                 deviceName = cfg.deviceName
                 pairCode = cfg.pairCode
@@ -124,13 +152,18 @@ object TvLinkServer {
         }
     }
 
-    /** 刷新 IP（比如刚连上 Wi-Fi 时） */
+    /** 刷新 IP（比如刚连上 Wi-Fi 时），顺带补注册之前失败的 mDNS */
     @Synchronized
     fun refreshAddress() {
+        val c = appCtx ?: return
         val cfg = auth ?: return
-        val ip = Remote.lanIp() ?: return
-        if (running && port > 0 && ip != host) {
-            updateUiState(true, ip, port, cfg)
+        val ip = Remote.lanIp()
+        if (isRunningFlag && boundPort > 0) {
+            if (ip != null && ip != boundHost) {
+                boundHost = ip
+                updateUiState(true, ip, boundPort, cfg, null)
+            }
+            if (!mdnsRegistered) registerMdns(c, cfg, boundPort)
         }
     }
 
@@ -142,7 +175,7 @@ object TvLinkServer {
         val next = cur.copy(pairCode = randomDigits(6))
         saveAuth(c, next)
         auth = next
-        updateUiState(running, host, port, next)
+        updateUiState(isRunningFlag, boundHost, boundPort, next, lastStartError)
     }
 
     /** 重置授权：已配对的所有手机全部失效，并生成新的配对码 */
@@ -153,10 +186,10 @@ object TvLinkServer {
         val next = cur.copy(token = randomToken(32), pairCode = randomDigits(6))
         saveAuth(c, next)
         auth = next
-        updateUiState(running, host, port, next)
+        updateUiState(isRunningFlag, boundHost, boundPort, next, lastStartError)
     }
 
-    private fun updateUiState(isRunning: Boolean, ip: String?, p: Int, cfg: AuthConfig) {
+    private fun updateUiState(isRunning: Boolean, ip: String?, p: Int, cfg: AuthConfig, err: String? = null) {
         val qr = if (isRunning && !ip.isNullOrBlank() && ip != "0.0.0.0" && p > 0) {
             LinkQr.buildUri(ip, p, cfg.pairCode, cfg.deviceName, cfg.deviceId)
         } else null
@@ -167,6 +200,7 @@ object TvLinkServer {
             deviceName = cfg.deviceName
             pairCode = cfg.pairCode
             qrUri = qr
+            startError = err
         }
     }
 
@@ -199,8 +233,15 @@ object TvLinkServer {
         runCatching {
             val f = File(ctx.filesDir, "link-auth.json")
             val tmp = File(ctx.filesDir, "link-auth.json.tmp")
-            tmp.writeText(gson.toJson(cfg))
-            tmp.renameTo(f)
+            java.io.FileOutputStream(tmp).use { out ->
+                out.write(gson.toJson(cfg).toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.fd.sync()
+            }
+            if (!tmp.renameTo(f)) {
+                f.delete()
+                tmp.renameTo(f)
+            }
         }.onFailure { Log.w(TAG, "saveAuth", it) }
     }
 
@@ -233,12 +274,15 @@ object TvLinkServer {
             }
             val listener = object : NsdManager.RegistrationListener {
                 override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                    mdnsRegistered = true
                     Log.i(TAG, "mDNS registered: ${serviceInfo.serviceName} :$listenPort")
                 }
                 override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    mdnsRegistered = false
                     Log.w(TAG, "mDNS registration failed: $errorCode")
                 }
                 override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
+                    mdnsRegistered = false
                     Log.i(TAG, "mDNS unregistered")
                 }
                 override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
@@ -248,10 +292,14 @@ object TvLinkServer {
             nsdManager = mgr
             nsdListener = listener
             mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
-        }.onFailure { Log.w(TAG, "registerMdns", it) }
+        }.onFailure {
+            mdnsRegistered = false
+            Log.w(TAG, "registerMdns", it)
+        }
     }
 
     private fun unregisterMdns() {
+        mdnsRegistered = false
         val mgr = nsdManager
         val listener = nsdListener
         nsdManager = null
@@ -295,6 +343,9 @@ object TvLinkServer {
             }
         }
 
+        private fun activePlaySession(nav: Navigator?): PlaySession? =
+            if (nav?.stack?.lastOrNull() is Route.Player) PlaySession.current?.get()?.takeIf { !it.released } else null
+
         override fun status(): TvStatus = onMain(5_000L) {
             val nav = Navigator.current
             val route = when (nav?.stack?.lastOrNull()) {
@@ -312,10 +363,11 @@ object TvLinkServer {
                 val muted = am.isStreamMute(AudioManager.STREAM_MUSIC) || cur == 0
                 VolumeState(cur, max, muted)
             }
-            val ps = PlaySession.current?.get()
+            val ps = activePlaySession(nav)
             val pb = ps?.let { s ->
                 val curLine = s.line
-                val lines = s.set.lines.take(40).map { l ->
+                val ordered = dev.personal.tv.source.Lines.ordered(s.set, curLine?.key, emptyList())
+                val lines = ordered.take(40).map { l ->
                     LineSummary(
                         key = l.key,
                         siteName = l.siteName,
@@ -327,11 +379,12 @@ object TvLinkServer {
                 }
                 val eps = curLine?.episodes?.take(200)?.mapIndexed { i, e -> EpSummary(i + 1, e.name) }
                     ?: (1..s.episodeCount.coerceAtMost(200)).map { EpSummary(it, "第 $it 集") }
+                val activeEp = if (curLine != null && s.ep in 1..curLine.episodes.size) s.ep else s.epNumber
                 PlaybackState(
                     titleId = s.t.id,
                     titleName = s.t.name,
                     poster = s.t.poster,
-                    ep = s.epNumber,
+                    ep = activeEp,
                     epName = s.epName,
                     epText = s.epText(),
                     episodeCount = s.episodeCount,
@@ -354,12 +407,13 @@ object TvLinkServer {
 
         override fun cast(req: CastRequest): ApiResult = onMain(10_000L) {
             val nav = Navigator.current ?: return@onMain ApiResult(false, error = "电视界面还没就绪")
-            val incoming = req.title
-            val id = req.titleId.ifBlank { incoming?.id.orEmpty() }
+            val incoming = req.title?.takeIf { it.isValid() }
+            @Suppress("SENSELESS_COMPARISON")
+            val id = req.titleId.orEmpty().ifBlank { incoming?.id.orEmpty() }
             if (id.isBlank()) return@onMain ApiResult(false, error = "缺少片目 id")
             if (incoming != null) Catalog.put(listOf(incoming))
             val title = Catalog.get(id) ?: incoming
-                ?: return@onMain ApiResult(false, error = "电视片库里找不到这部片，请随请求带上片目信息")
+                ?: return@onMain ApiResult(false, error = "电视片库里找不到这部片，请随请求带上完整片目信息")
             if (req.action == "detail") {
                 nav.openDetail(title.id)
                 nav.toast("手机打开《${title.name}》")
@@ -377,7 +431,7 @@ object TvLinkServer {
 
         override fun control(req: ControlRequest): ApiResult = onMain(15_000L) {
             val nav = Navigator.current
-            val ps = PlaySession.current?.get()
+            val ps = activePlaySession(nav)
             val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             when (req.cmd) {
                 "toggle_play" -> {
@@ -415,7 +469,8 @@ object TvLinkServer {
                 }
                 "prev_ep" -> {
                     if (ps == null) return@onMain ApiResult(false, error = "电视当前没有在播放")
-                    ps.touch(); ps.playPrev()
+                    ps.touch()
+                    if (!ps.playPrev()) return@onMain ApiResult(false, error = "已经是第一集了")
                     ApiResult(true, "已切到上一集")
                 }
                 "select_ep" -> {
@@ -445,7 +500,8 @@ object TvLinkServer {
                 }
                 "set_speed" -> {
                     if (ps == null) return@onMain ApiResult(false, error = "电视当前没有在播放")
-                    val sp = (req.speed ?: 1f).coerceIn(0.5f, 3f)
+                    val raw = req.speed?.takeIf { it.isFinite() } ?: 1f
+                    val sp = raw.coerceIn(0.5f, 3f)
                     ps.touch(); ps.setRate(sp)
                     ApiResult(true, "倍速 ${sp}x")
                 }
@@ -519,7 +575,11 @@ object TvLinkServer {
         override fun addSource(req: AddSourceRequest): SourcesResponse {
             val added = runBlocking {
                 val job = scope.async { Sources.add(req.name, req.url) }
-                withTimeoutOrNull(40_000L) { job.await() } ?: error("超时：电视 40 秒内没下载到这个配置")
+                try {
+                    withTimeoutOrNull(40_000L) { job.await() } ?: error("超时：电视 40 秒内没下载到这个配置")
+                } finally {
+                    if (job.isActive) job.cancel()
+                }
             }
             return onMain(5_000L) {
                 if (req.select) added.firstOrNull()?.let { Sources.select(it) }
@@ -547,20 +607,60 @@ object TvLinkServer {
         }
     }
 
-    private class HttpServer(port: Int, private val router: LinkRouter) : NanoHTTPD(port) {
+    internal class HttpServer(hostname: String?, port: Int, private val router: LinkRouter) : NanoHTTPD(hostname, port) {
         override fun serve(session: IHTTPSession): Response {
+            val path = session.uri.substringBefore('?').trimEnd('/').ifEmpty { "/" }
             val body = if (session.method == Method.POST || session.method == Method.PUT) {
-                val files = HashMap<String, String>()
-                runCatching { session.parseBody(files) }
-                files["postData"].orEmpty()
+                val maxBytes = if (path == "/api/v1/sync") MAX_SYNC_BODY else MAX_JSON_BODY
+                val read = readBodyUtf8(session, maxBytes)
+                if (read == null) {
+                    return newFixedLengthResponse(
+                        mapStatus(413),
+                        "application/json; charset=utf-8",
+                        """{"ok":false,"error":"payload_too_large"}""",
+                    ).apply {
+                        // 未读取超长请求体，必须关闭当前连接避免残留字节污染同一 keep-alive 连接的下一个请求
+                        setKeepAlive(false)
+                        addHeader("Connection", "close")
+                    }
+                }
+                read
             } else ""
-            val reply = router.handle(session.method.name, session.uri, session.headers, body)
-            val status = mapStatus(reply.status)
-            return newFixedLengthResponse(status, reply.contentType, reply.body).apply {
-                addHeader("Access-Control-Allow-Origin", "*")
-                addHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, ${LinkProtocol.HEADER_TOKEN}")
-                addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            val fullUri = session.queryParameterString?.takeIf { it.isNotEmpty() }
+                ?.let { "${session.uri}?$it" } ?: session.uri
+            val reply = router.handle(
+                method = session.method.name,
+                rawUri = fullUri,
+                headers = session.headers,
+                body = body,
+                clientIp = session.remoteIpAddress.orEmpty(),
+            )
+            return newFixedLengthResponse(mapStatus(reply.status), reply.contentType, reply.body)
+        }
+
+        /**
+         * 直接按 UTF-8 读取受限请求体，避开 NanoHTTPD.parseBody 两个坑：
+         * 1. Content-Type: application/json 未显式带 charset=utf-8 时按 US-ASCII 破坏中文；
+         * 2. 未鉴权大请求体无限写临时文件并全量载入内存导致电视盒子 OOM。
+         * 超出 [maxBytes] 时返回 null（由上层回 413）。
+         */
+        private fun readBodyUtf8(session: IHTTPSession, maxBytes: Int): String? {
+            val lenHeader = session.headers["content-length"]?.trim()
+            val len = lenHeader?.toLongOrNull() ?: 0L
+            if (len < 0L || len > maxBytes.toLong()) return null
+            if (len == 0L) return ""
+            val expected = len.toInt()
+            val inp = session.inputStream ?: return ""
+            val out = java.io.ByteArrayOutputStream(minOf(expected, 16 * 1024))
+            val buf = ByteArray(8192)
+            var remaining = expected
+            while (remaining > 0) {
+                val n = inp.read(buf, 0, minOf(buf.size, remaining))
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                remaining -= n
             }
+            return String(out.toByteArray(), Charsets.UTF_8)
         }
 
         private fun mapStatus(code: Int): Response.IStatus = when (code) {
@@ -570,11 +670,20 @@ object TvLinkServer {
             401 -> Response.Status.UNAUTHORIZED
             403 -> Response.Status.FORBIDDEN
             404 -> Response.Status.NOT_FOUND
+            413 -> object : Response.IStatus {
+                override fun getDescription() = "413 Payload Too Large"
+                override fun getRequestStatus() = 413
+            }
             429 -> object : Response.IStatus {
                 override fun getDescription() = "429 Too Many Requests"
                 override fun getRequestStatus() = 429
             }
             else -> Response.Status.INTERNAL_ERROR
+        }
+
+        companion object {
+            private const val MAX_JSON_BODY = 64 * 1024
+            private const val MAX_SYNC_BODY = 2 * 1024 * 1024
         }
     }
 

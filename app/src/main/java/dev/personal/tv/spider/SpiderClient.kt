@@ -21,9 +21,13 @@ import java.util.concurrent.TimeUnit
 object SpiderClient {
     private const val TAG = "SpiderClient"
 
+    private val connLock = Any()
     @Volatile private var host: ISpiderHost? = null
-    @Volatile private var latch = CountDownLatch(1)
+    private var connectingLatch: CountDownLatch? = null
     private var bound = false
+    private var generation = 0L
+    private var lastRebindAt = 0L
+    private val rebindScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     private lateinit var app: Context
 
     /** 插件进程退出时通知（源调试页显示原因） */
@@ -31,69 +35,115 @@ object SpiderClient {
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, b: IBinder) {
-            host = ISpiderHost.Stub.asInterface(b)
+            val stub = ISpiderHost.Stub.asInterface(b)
+            val myGen: Long
+            synchronized(connLock) {
+                myGen = ++generation
+                host = stub
+                connectingLatch?.countDown()
+                connectingLatch = null
+            }
             val linked = runCatching {
                 b.linkToDeath({
-                    host = null
-                    latch = CountDownLatch(1)
-                    Thread({
-                        runCatching { Thread.sleep(500) } // 退出原因要等系统记下来
-                        val why = exitReason()
-                        Log.w(TAG, "spider process died: $why")
-                        onDeath?.invoke(why)
-                        rebind()
-                    }, "spider-rebind").start()
+                    val stale = synchronized(connLock) {
+                        if (generation != myGen) true else {
+                            host = null
+                            if (connectingLatch == null) connectingLatch = CountDownLatch(1)
+                            false
+                        }
+                    }
+                    if (!stale) scheduleRebind(delayMs = 500L, reportDeath = true)
                 }, 0)
             }.isSuccess
             if (!linked) {
-                host = null
-                latch = CountDownLatch(1)
-                Thread({ rebind() }, "spider-rebind").start()
-                return
+                markDisconnected(myGen)
+                scheduleRebind(delayMs = 200L, reportDeath = false)
             }
-            latch.countDown()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            host = null
-            latch = CountDownLatch(1)
+            markDisconnected()
         }
 
         /** 系统放弃了这个绑定（进程反复崩溃）：不会再自己连回来，要重新绑 */
         override fun onBindingDied(name: ComponentName?) {
-            host = null
-            latch = CountDownLatch(1)
-            Thread { rebind() }.start()
+            markDisconnected()
+            scheduleRebind(delayMs = 200L, reportDeath = false)
         }
+    }
+
+    private fun markDisconnected(expectedGen: Long? = null) {
+        synchronized(connLock) {
+            if (expectedGen != null && generation != expectedGen) return
+            host = null
+            if (connectingLatch == null) connectingLatch = CountDownLatch(1)
+        }
+    }
+
+    /** 合并同一波重连请求，避免多个并发线程互相 unbind 打断正在建立的新绑定 */
+    private fun scheduleRebind(delayMs: Long, reportDeath: Boolean) {
+        if (!rebindScheduled.compareAndSet(false, true)) return
+        Thread({
+            try {
+                if (delayMs > 0) runCatching { Thread.sleep(delayMs) }
+                if (reportDeath) {
+                    val why = exitReason()
+                    Log.w(TAG, "spider process died: $why")
+                    onDeath?.invoke(why)
+                }
+                if (host == null) rebind(force = true)
+            } finally {
+                rebindScheduled.set(false)
+            }
+        }, "spider-rebind").start()
     }
 
     /**
      * 插件进程死了马上重新绑定。只等系统自己重启不行：短时间里崩两次（插件原生崩溃），系统会把重启推到半小时以后，
      * 这期间所有插件调用都是「插件进程没起来」。解绑会撤掉那个排队的重启，再绑就是立刻起一个新进程。
      */
-    @Synchronized
-    private fun rebind() {
-        if (!bound) return
-        runCatching { app.unbindService(conn) }
-        bound = false
-        bind(app)
+    private fun rebind(force: Boolean = false) {
+        synchronized(connLock) {
+            if (host != null) return
+            val now = System.currentTimeMillis()
+            if (!force && now - lastRebindAt < 2_000L) return
+            lastRebindAt = now
+            if (bound) {
+                runCatching { app.unbindService(conn) }
+                bound = false
+            }
+            if (connectingLatch == null) connectingLatch = CountDownLatch(1)
+            bindLocked(app)
+        }
+    }
+
+    private fun bindLocked(ctx: Context) {
+        app = ctx.applicationContext
+        if (bound) return
+        if (connectingLatch == null && host == null) connectingLatch = CountDownLatch(1)
+        bound = app.bindService(Intent(app, SpiderService::class.java), conn, Context.BIND_AUTO_CREATE)
     }
 
     /** App 启动时先拉起插件进程（本地代理也随之起来） */
-    @Synchronized
     fun bind(ctx: Context) {
-        app = ctx.applicationContext
-        if (bound) return
-        bound = app.bindService(Intent(app, SpiderService::class.java), conn, Context.BIND_AUTO_CREATE)
+        synchronized(connLock) { bindLocked(ctx) }
     }
 
     private fun host(): ISpiderHost {
         host?.let { return it }
-        if (!bound) bind(app)
-        // 插件进程刚被杀时，系统重新拉起要一两秒；等不到就重新绑一次再等
-        if (!latch.await(10, TimeUnit.SECONDS)) {
-            rebind()
-            if (!latch.await(10, TimeUnit.SECONDS)) error("插件进程没起来")
+        val firstLatch = synchronized(connLock) {
+            host?.let { return it }
+            if (!bound) bindLocked(app)
+            connectingLatch ?: CountDownLatch(1).also { connectingLatch = it }
+        }
+        // 插件进程刚被杀时，系统重新拉起要一两秒；等不到就触发一次去重重绑再等
+        if (!firstLatch.await(10, TimeUnit.SECONDS) && host == null) {
+            rebind(force = false)
+            val secondLatch = synchronized(connLock) {
+                host?.let { return it }
+                connectingLatch ?: CountDownLatch(1).also { connectingLatch = it }
+            }
+            if (!secondLatch.await(10, TimeUnit.SECONDS)) error("插件进程没起来")
         }
         return host ?: error("插件进程没起来")
     }
@@ -102,7 +152,8 @@ object SpiderClient {
         val r: String? = try {
             host().call(jar, md5.orEmpty(), key, api, ext, method, args.toList())
         } catch (e: DeadObjectException) {
-            host = null
+            markDisconnected()
+            scheduleRebind(delayMs = 200L, reportDeath = false)
             error("插件进程退出了（插件崩溃或自行结束）")
         } catch (e: RemoteException) {
             Log.w(TAG, "IPC 失败 $key.$method", e)

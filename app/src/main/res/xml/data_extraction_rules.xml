@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ 数据提取规则：云备份与设备迁移均排除局域网令牌、配对密钥与私有片源配置 -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="lan-token" />
+        <exclude domain="file" path="link-auth.json" />
+        <exclude domain="file" path="last-crash.txt" />
+        <exclude domain="sharedpref" path="tv_link_client.xml" />
+        <exclude domain="sharedpref" path="sources.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="lan-token" />
+        <exclude domain="file" path="link-auth.json" />
+        <exclude domain="file" path="last-crash.txt" />
+        <exclude domain="sharedpref" path="tv_link_client.xml" />
+        <exclude domain="sharedpref" path="sources.xml" />
+    </device-transfer>
+</data-extraction-rules>

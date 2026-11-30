@@ -206,6 +206,10 @@ class PlaySession(
     private val adopted = HashSet<String>()
     private val localDl = HashMap<String, Pair<Downloads.Meta, Download>>()
 
+    /** 已经释放（退出播放页后，防止局域网联动继续读取或操控已释放的 ExoPlayer） */
+    @Volatile var released: Boolean = false
+        private set
+
     /** 当前线路的集数（没线路时按豆瓣） */
     val episodeCount get() = line?.episodes?.size ?: maxOf(t.airedEps, 1)
 
@@ -314,8 +318,16 @@ class PlaySession(
     private fun start(ep: Int, startMs: Long, prefer: String?, only: PlayLine? = null, first: PlayLine? = null) {
         job?.cancel()
         stopPrefetch()
+        // 先停掉旧流，避免找线路期间旧视频继续播、触发 onEnded/onPlayerError 或回写旧进度覆盖新剧集
+        if (player.playbackState != Player.STATE_IDLE) {
+            player.stop()
+            player.clearMediaItems()
+        }
+        bufferingSince = 0
         this.ep = ep
         wantMs = startMs
+        posMs = startMs
+        durMs = 0L
         Log.i(TAG, "start 第 $ep 集 · 从 ${startMs / 1000}s · 先试 ${only?.key ?: first?.key ?: prefer}${if (pinned) "（固定）" else ""}")
         enter(Phase.FIND)
         manual = only != null
@@ -345,15 +357,23 @@ class PlaySession(
         playEpisode(if (i >= 0) i + 1 else ep + 1, n)
     }
 
-    fun playPrev() {
+    fun playPrev(): Boolean {
         val eps = line?.episodes
         if (!eps.isNullOrEmpty()) {
-            val cur = epName?.let { n -> eps.indexOfFirst { it.name == n } }?.takeIf { it >= 0 } ?: (ep - 1)
+            val cur = (ep - 1).takeIf { it in eps.indices && (epName == null || eps[it].name == epName) }
+                ?: epName?.let { n -> eps.indexOfFirst { it.name == n } }?.takeIf { it >= 0 }
+                ?: (ep - 1)
             val prevIdx = cur - 1
-            if (prevIdx >= 0) playEpisode(prevIdx + 1, eps[prevIdx].name)
+            if (prevIdx >= 0) {
+                playEpisode(prevIdx + 1, eps[prevIdx].name)
+                return true
+            }
+            return false
         } else if (ep > 1) {
             playEpisode(ep - 1, null)
+            return true
         }
+        return false
     }
 
     /** 当前线路的分集按序号显示（电视剧）；false = 按名字（综艺）；还没线路 = null */
@@ -368,13 +388,26 @@ class PlaySession(
     /** 「第 3 集」或者「11.01 上」 */
     fun epText(name: String? = epName, idx: Int = epNumber) = Eps.text(name, idx, t.name, numericLine)
 
+    private var nextNameCacheKey: String? = null
+    private var nextNameCacheVal: String? = null
+
     /**
      * 下一集的名字，没有就是 null。按序号的线路找「第 n+1 集」，按名字的是后面第一个正片（都跳过花絮、预告）。
      * 当前线路没有（这个站缺这一集、还没更新）就到别的线路里找，播的时候自动换过去。
+     * 按当前线路、集名与线路集状态缓存，避免播放页每 500ms 重组时反复在主线程全量排序扫描。
      */
     val nextName: String? get() {
         val n = epName ?: return null
         val l = line ?: return null
+        val cacheKey = "${l.key}|$n|${set.lines.size}|${set.failed.size}|${l.episodes.size}"
+        if (cacheKey == nextNameCacheKey) return nextNameCacheVal
+        val computed = computeNextName(l, n)
+        nextNameCacheKey = cacheKey
+        nextNameCacheVal = computed
+        return computed
+    }
+
+    private fun computeNextName(l: PlayLine, n: String): String? {
         Eps.nextIndex(l.episodes, n, t.name, numericLine ?: true).takeIf { it >= 0 }?.let { return l.episodes[it].name }
         for (o in Lines.ordered(set, l.key, emptyList())) {
             if (o.key == l.key) continue
@@ -524,6 +557,8 @@ class PlaySession(
     }
 
     fun release() {
+        released = true
+        if (current?.get() === this) current = null
         save()
         hungry = false
         MediaCache.playerHungry(this, false)
@@ -905,9 +940,11 @@ class PlaySession(
         val i = Eps.indexOf(l.episodes, n, t.name).takeIf { it >= 0 } ?: run { prefetchText = null; return }
         val e = l.episodes[i]
         prefetchText = "正在解析下一集"
-        val info = runCatching { withTimeoutOrNull(RESOLVE_S * 1000L) { resolveInfo(ctx, c, l.siteKey, l.flag, e.url) } }.getOrNull()
+        // 预缓存禁止拉起 WebView 嗅探，避免播放硬解期间在低内存电视盒子上抢显存/OOM
+        val info = runCatching { withTimeoutOrNull(RESOLVE_S * 1000L) { resolveInfo(ctx, c, l.siteKey, l.flag, e.url, allowWebSniff = false) } }.getOrNull()
         if (info == null) { prefetchText = null; return }
         val fmt = info.format ?: withContext(Dispatchers.IO) { formatOf(info) }
+        if (fmt == "html") { prefetchText = null; return }
         info.format = fmt
         pre = Pre(l.key, e.url, info, System.currentTimeMillis())
         val nf = MediaCache.factory(info.headers, MediaCache.play, background = true)
@@ -1035,7 +1072,7 @@ class PlaySession(
             parts += if (ahead > 0) "已缓冲 ${aheadText(ahead)}" else "还没缓冲"
             if (player.isLoading) parts += speedText(rate)
             prefetchText?.let { parts += "预缓存 $it" }
-            parts += clock.format(java.util.Date(now))
+            parts += synchronized(clock) { clock.format(java.util.Date(now)) }
             return parts.joinToString(" · ")
         }
         if (state != Player.STATE_BUFFERING) return null
@@ -1070,16 +1107,24 @@ class PlaySession(
         const val LOCAL = "local"
 
         /** 站点 / 插件给出这一集的播放地址；要网页解析的走解析（[onParse] 给界面换提示） */
-        suspend fun resolveInfo(ctx: Context, c: TvConfig, siteKey: String, flag: String, url: String, onParse: () -> Unit = {}): PlayInfo? {
+        suspend fun resolveInfo(
+            ctx: Context,
+            c: TvConfig,
+            siteKey: String,
+            flag: String,
+            url: String,
+            allowWebSniff: Boolean = true,
+            onParse: () -> Unit = {},
+        ): PlayInfo? {
             val s = c.sites.firstOrNull { it.key == siteKey } ?: return null
             val api = withContext(Dispatchers.IO) { Sites.get(ctx, c, s) }
             val p = withContext(Dispatchers.IO) { api.play(flag, url) }
             if (!p.parse && !p.jx) return p
             onParse()
-            return Parser.resolve(ctx, c, flag, p, withContext(Dispatchers.IO) { api.videoCheck() })?.info
+            return Parser.resolve(ctx, c, flag, p, withContext(Dispatchers.IO) { api.videoCheck() }, allowWebSniff = allowWebSniff)?.info
         }
 
-        /** 地址没扩展名时探一下开头几个字节，HLS/DASH 要告诉播放器 */
+        /** 地址没扩展名时探一下响应头和开头几个字节，识别 HLS/DASH 及误返回的 HTML 网页 */
         fun formatOf(p: PlayInfo): String? {
             val u = p.url.lowercase()
             if (".m3u8" in u) return "hls"
@@ -1091,10 +1136,13 @@ class PlaySession(
                 if (p.headers.keys.none { it.equals("User-Agent", true) }) req.header("User-Agent", "Mozilla/5.0 (Linux; Android 12) Chrome/120")
                 Net.client.newBuilder().callTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()
                     .newCall(req.build()).execute().use { r ->
+                        val ct = r.header("Content-Type").orEmpty().lowercase()
                         val head = r.body?.byteStream()?.let { s -> ByteArray(2048).let { b -> String(b, 0, s.read(b).coerceAtLeast(0)) } }.orEmpty()
+                        val trimmed = head.trimStart().lowercase()
                         when {
-                            head.startsWith("#EXTM3U") -> "hls"
-                            "<MPD" in head -> "dash"
+                            head.startsWith("#EXTM3U") || "mpegurl" in ct -> "hls"
+                            "<MPD" in head || "dash+xml" in ct -> "dash"
+                            "text/html" in ct || trimmed.startsWith("<!doctype html") || trimmed.startsWith("<html") -> "html"
                             else -> null
                         }
                     }

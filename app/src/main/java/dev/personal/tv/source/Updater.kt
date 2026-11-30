@@ -73,8 +73,10 @@ object Updater {
         File(app.cacheDir, "update").listFiles()?.forEach { it.delete() }
         val sp = app.getSharedPreferences("update", Context.MODE_PRIVATE)
         if (System.currentTimeMillis() - sp.getLong("at", 0) > EVERY) scope.launch {
-            sp.edit().putLong("at", System.currentTimeMillis()).apply()
-            if (check() && latest != sp.getString("told", null)) {
+            val found = check()
+            // 仅在联网检查成功（非 FAILED）后记录本次检查时间，避免电视开机断网时白白等 12 小时
+            if (state != St.FAILED) sp.edit().putLong("at", System.currentTimeMillis()).apply()
+            if (found && latest != sp.getString("told", null)) {
                 sp.edit().putString("told", latest).apply()
                 withContext(Dispatchers.Main) { dev.personal.tv.ui.Navigator.current?.toast("有新版本 $latest，到「设置 → 检查更新」里一键升级") }
             }
@@ -163,6 +165,7 @@ object Updater {
     private suspend fun download() = withContext(Dispatchers.IO) {
         val url = apkUrl ?: return@withContext
         val ver = withContext(Dispatchers.Main) {
+            if (state == St.DOWNLOADING || state == St.CHECKING) return@withContext null
             state = St.DOWNLOADING; progress = 0f; note = null; qr = null
             latest
         } ?: return@withContext
@@ -221,14 +224,41 @@ object Updater {
         }
     }
 
-    /** 下下来的包要是我们自己、版本更新；签名系统安装时会再核对 */
+    /** 下下来的包要是我们自己、版本更新且签名证书一致（防第三方镜像篡改） */
     private fun verify(f: File): String? {
         @Suppress("DEPRECATION")
-        val pi = app.packageManager.getPackageArchiveInfo(f.path, 0) ?: return "安装包损坏"
+        val flags = if (Build.VERSION.SDK_INT >= 28) android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES else android.content.pm.PackageManager.GET_SIGNATURES
+        @Suppress("DEPRECATION")
+        val pi = app.packageManager.getPackageArchiveInfo(f.path, flags)
+            ?: app.packageManager.getPackageArchiveInfo(f.path, 0)
+            ?: return "安装包损坏"
         if (pi.packageName != app.packageName) return "不是 SStudioTV 的安装包"
         val code = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
         if (code <= currentCode) return "下到的版本不比现在新"
+        val installedSigs = signingCertDigests(installedPackageInfo(flags))
+        val archiveSigs = signingCertDigests(pi)
+        if (installedSigs.isNotEmpty() && archiveSigs.isNotEmpty() && (installedSigs intersect archiveSigs).isEmpty()) {
+            return "安装包签名与当前版本不一致"
+        }
         return null
+    }
+
+    private fun installedPackageInfo(flags: Int) = runCatching {
+        @Suppress("DEPRECATION")
+        app.packageManager.getPackageInfo(app.packageName, flags)
+    }.getOrNull()
+
+    private fun signingCertDigests(pi: android.content.pm.PackageInfo?): Set<String> {
+        if (pi == null) return emptySet()
+        @Suppress("DEPRECATION")
+        val sigs = if (Build.VERSION.SDK_INT >= 28) {
+            pi.signingInfo?.let { si -> if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory }
+                ?: pi.signatures
+        } else {
+            pi.signatures
+        } ?: return emptySet()
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        return sigs.map { s -> md.digest(s.toByteArray()).joinToString("") { "%02x".format(it) } }.toSet()
     }
 
     /** MainActivity.onResume：从「允许安装应用」设置页回来，允许了就接着装 */

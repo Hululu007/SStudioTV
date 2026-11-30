@@ -30,4 +30,11 @@ class SearchQueryTest {
         val cn = SearchQuery.rank(listOf(t("1", "海上繁花", 22224), t("2", "繁花", 5000)), "繁花")
         assertEquals("2", cn.first().id)
     }
+
+    @Test fun searchIndexQueriesIncludeFutureYears() {
+        val q2028 = SearchIndex.buildQueries(2028)
+        assertEquals(true, ("tv" to "电视剧,2028") in q2028)
+        assertEquals(true, ("movie" to "电影,2028") in q2028)
+        assertEquals(true, ("tv" to "综艺,2028") in q2028)
+    }
 }
