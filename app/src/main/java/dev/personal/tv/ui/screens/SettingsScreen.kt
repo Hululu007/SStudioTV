@@ -27,10 +27,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -40,6 +42,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.Text
 import dev.personal.tv.audio.AudioFx
 import dev.personal.tv.data.Prefs
@@ -58,6 +62,7 @@ import dev.personal.tv.ui.components.Toggle
 import dev.personal.tv.ui.components.remembered
 import dev.personal.tv.ui.theme.Dimens
 import dev.personal.tv.ui.theme.Palette
+import dev.personal.tv.ui.theme.TvScale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -71,13 +76,19 @@ fun SettingsScreen() {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val mem = nav.mem("settings")
     val first = remember { FocusRequester() }
+    val linkQrReq = remember { FocusRequester() }
     var sites by remember { mutableStateOf<List<SiteCfg>?>(null) }
     var err by remember { mutableStateOf<String?>(null) }
     val crashFile = remember(ctx) { File(ctx.filesDir, "last-crash.txt") }
     var crashText by remember { mutableStateOf(runCatching { crashFile.takeIf { it.exists() }?.readText()?.takeIf { it.isNotBlank() } }.getOrNull()) }
     var showCrash by remember { mutableStateOf(false) }
     var showLink by remember { mutableStateOf(false) }
+    var linkCloseTick by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
+    LaunchedEffect(linkCloseTick) {
+        if (linkCloseTick == 0) return@LaunchedEffect
+        withFrameNanos { }; delay(60); runCatching { linkQrReq.requestFocus() }
+    }
     LaunchedEffect(Sources.url, Prefs.searchAll) {
         if (Sources.empty) { sites = null; err = "还没有片源，先到「片源」里加一个"; return@LaunchedEffect }
         try {
@@ -120,6 +131,8 @@ fun SettingsScreen() {
                     !Prefs.tvLinkEnabled -> "已关闭 · 开启后手机可投屏、同步想看与进度、遥控播放"
                     dev.personal.tv.link.TvLinkServer.running ->
                         "运行中 · ${dev.personal.tv.link.TvLinkServer.address ?: "等待局域网"} · 配对码 ${dev.personal.tv.link.TvLinkServer.formattedPairCode()}"
+                    dev.personal.tv.link.TvLinkServer.startError != null ->
+                        "启动失败 · ${dev.personal.tv.link.TvLinkServer.startError}"
                     else -> "正在启动局域网服务…"
                 },
                 Modifier.remembered(mem, "tvlink"),
@@ -134,8 +147,8 @@ fun SettingsScreen() {
             ) { fg -> Toggle(Prefs.tvLinkEnabled, onLight = fg == Palette.Bg) }
             if (Prefs.tvLinkEnabled) Row(
                 "扫码配对 / 连接信息",
-                dev.personal.tv.link.TvLinkServer.lastEvent ?: "查看配对二维码和 6 位配对码，仅同一局域网可用",
-                Modifier.remembered(mem, "tvlink_qr"),
+                dev.personal.tv.link.TvLinkServer.startError ?: dev.personal.tv.link.TvLinkServer.lastEvent ?: "查看配对二维码和 6 位配对码，仅同一局域网可用",
+                Modifier.focusRequester(linkQrReq).remembered(mem, "tvlink_qr"),
                 onClick = {
                     scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                         if (!dev.personal.tv.link.TvLinkServer.running) dev.personal.tv.link.TvLinkServer.start(ctx.applicationContext)
@@ -228,7 +241,10 @@ fun SettingsScreen() {
                 scope.launch(kotlinx.coroutines.Dispatchers.IO) { dev.personal.tv.link.TvLinkServer.resetPairing() }
                 nav.toast("已重置授权，旧手机需重新配对")
             },
-            onClose = { showLink = false },
+            onRetry = {
+                scope.launch(kotlinx.coroutines.Dispatchers.IO) { dev.personal.tv.link.TvLinkServer.start(ctx.applicationContext) }
+            },
+            onClose = { showLink = false; linkCloseTick++ },
         )
     }
     }
@@ -236,50 +252,70 @@ fun SettingsScreen() {
 }
 
 @Composable
-private fun TvLinkOverlay(onRotateCode: () -> Unit, onReset: () -> Unit, onClose: () -> Unit) {
+private fun TvLinkOverlay(onRotateCode: () -> Unit, onReset: () -> Unit, onRetry: () -> Unit, onClose: () -> Unit) {
     val closeReq = remember { FocusRequester() }
-    BackHandler { onClose() }
-    LaunchedEffect(Unit) { delay(50); runCatching { closeReq.requestFocus() } }
+    val running = dev.personal.tv.link.TvLinkServer.running
+    val startErr = dev.personal.tv.link.TvLinkServer.startError
     val qr = dev.personal.tv.link.TvLinkServer.qrUri
     val addr = dev.personal.tv.link.TvLinkServer.address
     val code = dev.personal.tv.link.TvLinkServer.formattedPairCode()
     val name = dev.personal.tv.link.TvLinkServer.deviceName
     val last = dev.personal.tv.link.TvLinkServer.lastEvent
-    Box(
-        Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.82f))
-            .padding(horizontal = Dimens.SafeH, vertical = Dimens.SafeV),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            Modifier.width(640.dp).background(Palette.Panel, RoundedCornerShape(16.dp)).padding(26.dp),
-            horizontalArrangement = Arrangement.spacedBy(26.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        TvScale {
+            LaunchedEffect(Unit) { delay(60); runCatching { closeReq.requestFocus() } }
             Box(
-                Modifier.size(188.dp).background(if (qr != null) Color.White else Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp)).padding(10.dp),
+                Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.82f))
+                    .padding(horizontal = Dimens.SafeH, vertical = Dimens.SafeV),
                 contentAlignment = Alignment.Center,
             ) {
-                if (qr != null) QrImage(qr, Modifier.fillMaxSize())
-                else T("未检测到局域网 IP", 11.sp, Palette.T3)
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                T("连接手机 · 局域网联动", 17.sp, weight = FontWeight.Bold)
-                T("同一 Wi‑Fi 下，在手机端 SStudioTV 打开「连电视」自动发现本机后输入下方配对码（或粘贴地址）。无需账号，不经过云端。", 10.sp, Palette.T2, lines = 3, lineHeight = 15.sp)
                 Row(
-                    Modifier.padding(top = 4.dp).background(Color.White.copy(alpha = 0.08f), RoundedCornerShape(10.dp)).padding(horizontal = 14.dp, vertical = 10.dp),
+                    Modifier.width(640.dp).background(Palette.Panel, RoundedCornerShape(16.dp)).padding(26.dp),
+                    horizontalArrangement = Arrangement.spacedBy(26.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    T("配对码", 10.sp, Palette.T3)
-                    Text(code.ifBlank { "------" }, color = Palette.Star, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, fontFamily = FontFamily.Monospace)
-                }
-                T("设备：$name", 10.sp, Palette.T2)
-                T("地址：${addr ?: "未联网（请确认电视已连 Wi‑Fi）"}", 10.sp, Palette.T3)
-                if (last != null) T("最近：$last", 9.5.sp, Palette.Douban)
-                Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Chip("换配对码", false, onRotateCode, size = 10.5.sp, height = 28.dp, idleBg = Color.White.copy(alpha = 0.08f))
-                    Chip("重置授权", false, onReset, size = 10.5.sp, height = 28.dp, idleBg = Color.White.copy(alpha = 0.08f))
-                    Chip("关闭", true, onClose, Modifier.focusRequester(closeReq), size = 10.5.sp, height = 28.dp)
+                    Box(
+                        Modifier.size(188.dp).background(if (qr != null) Color.White else Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp)).padding(10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (qr != null) QrImage(qr, Modifier.fillMaxSize())
+                        else T(
+                            when {
+                                startErr != null && !running -> "服务启动失败"
+                                !running -> "正在启动服务…"
+                                else -> "未检测到局域网 IP"
+                            },
+                            11.sp,
+                            if (startErr != null && !running) Palette.Bad else Palette.T3,
+                        )
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        T("连接手机 · 局域网联动", 17.sp, weight = FontWeight.Bold)
+                        T("同一 Wi‑Fi 下，在手机端 SStudioTV 打开「连电视」自动发现本机后输入下方配对码（或粘贴地址）。无需账号，不经过云端。", 10.sp, Palette.T2, lines = 3, lineHeight = 15.sp)
+                        Row(
+                            Modifier.padding(top = 4.dp).background(Color.White.copy(alpha = 0.08f), RoundedCornerShape(10.dp)).padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            T("配对码", 10.sp, Palette.T3)
+                            Text(code.ifBlank { "------" }, color = Palette.Star, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, fontFamily = FontFamily.Monospace)
+                        }
+                        T("设备：$name", 10.sp, Palette.T2)
+                        if (startErr != null && !running) {
+                            T("状态：$startErr", 10.sp, Palette.Bad, lines = 2)
+                        } else {
+                            T("地址：${addr ?: if (running) "未联网（请确认电视已连 Wi‑Fi）" else "正在启动局域网服务…"}", 10.sp, Palette.T3)
+                        }
+                        if (last != null) T("最近：$last", 9.5.sp, Palette.Douban)
+                        Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (startErr != null && !running) {
+                                Chip("重试启动", false, onRetry, size = 10.5.sp, height = 28.dp, idleBg = Color.White.copy(alpha = 0.08f))
+                            }
+                            Chip("换配对码", false, onRotateCode, size = 10.5.sp, height = 28.dp, idleBg = Color.White.copy(alpha = 0.08f))
+                            Chip("重置授权", false, onReset, size = 10.5.sp, height = 28.dp, idleBg = Color.White.copy(alpha = 0.08f))
+                            Chip("关闭", true, onClose, Modifier.focusRequester(closeReq), size = 10.5.sp, height = 28.dp)
+                        }
+                    }
                 }
             }
         }

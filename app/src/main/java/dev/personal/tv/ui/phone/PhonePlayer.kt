@@ -113,9 +113,14 @@ private val SPEEDS = listOf(0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
 fun PhonePlayer(r: Route.Player) {
     val nav = LocalNav.current
     val ctx = LocalContext.current
-    val t = Catalog.get(r.id) ?: return
+    val t = Catalog.get(r.id) ?: run {
+        Box(Modifier.fillMaxSize().background(PC.Bg), contentAlignment = Alignment.Center) {
+            Empty("找不到这部片", "片库中暂无这条记录，可能已被清理或片源已切换。", button = "返回", onButton = nav::back)
+        }
+        return
+    }
     val scope = rememberCoroutineScope()
-    val ps = remember { PlaySession(ctx, t, r.ep, r.epName, scope) }
+    val ps = remember { PlaySession(ctx, t, r.ep, r.epName, scope, selected = r.selected, resumeAtMs = r.resumeAtMs) }
     DisposableEffect(Unit) { onDispose { ps.release() } }
     val activity = currentActivity()
     FullScreenLandscape(activity)
@@ -126,11 +131,20 @@ fun PhonePlayer(r: Route.Player) {
     var poke by remember { mutableLongStateOf(0L) }
     /** 手势正在调的东西：拖进度、亮度、音量（显示在屏幕中间） */
     var gesture by remember { mutableStateOf<String?>(null) }
+    /** 是否为双击触发的短暂提示（自动消失） */
+    var gestureAutoHide by remember { mutableStateOf(false) }
     /** 拖进度条时先不跳，松手再跳 */
     var dragPos by remember { mutableStateOf<Float?>(null) }
 
     OnAppHidden(onHide = { ps.onHidden() }, onShow = { ps.onShown(); controls = true })
     LaunchedEffect(ps.notice) { ps.notice?.let { nav.toast(it); ps.notice = null } }
+    LaunchedEffect(gesture, gestureAutoHide) {
+        if (gesture != null && gestureAutoHide) {
+            delay(900)
+            gesture = null
+            gestureAutoHide = false
+        }
+    }
     LaunchedEffect(controls, poke, panel, ps.playing, dragPos) {
         if (controls && panel == null && ps.playing && dragPos == null) { delay(4500); controls = false }
     }
@@ -164,7 +178,7 @@ fun PhonePlayer(r: Route.Player) {
         GestureLayer(
             ps, locked, activity,
             onTap = { touch(); controls = !controls; if (panel != null) panel = null },
-            onGesture = { gesture = it; touch() },
+            onGesture = { txt, autoHide -> gesture = txt; gestureAutoHide = autoHide; touch() },
         )
 
         // ---------------- 中间的提示 ----------------
@@ -183,6 +197,9 @@ fun PhonePlayer(r: Route.Player) {
         ps.fail?.let {
             Dialog(Modifier.align(Alignment.Center), "播放不了", it) {
                 BigButton(height = 38.dp, primary = true, onClick = { ps.retry() }) { fg -> Tx("重试", 14.sp, fg, FontWeight.SemiBold) }
+                if (ps.loginRequired) {
+                    BigButton(height = 38.dp, onClick = { nav.openPansFromPlayer(ps.ep, ps.epName, ps.loginTarget(), ps.here()) }) { fg -> Tx("登录网盘", 14.sp, fg, FontWeight.SemiBold) }
+                }
                 BigButton(height = 38.dp, onClick = { panel = Panel.LINES }) { fg -> Tx("换线路", 14.sp, fg, FontWeight.SemiBold) }
                 BigButton(height = 38.dp, onClick = { nav.back() }) { fg -> Tx("退出", 14.sp, fg, FontWeight.SemiBold) }
             }
@@ -210,8 +227,7 @@ fun PhonePlayer(r: Route.Player) {
                     drawRect(Brush.verticalGradient(0f to Color.Black.copy(alpha = 0.6f), 0.25f to Color.Transparent, 0.6f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.75f)))
                 }.windowInsetsPadding(WindowInsets.displayCutout),
             ) {
-                // 顶栏
-                val castScope = rememberCoroutineScope()
+                // 顶栏（投屏复用顶层 scope，避免控制栏 4.5s 自动收起时把进行中的投屏请求取消）
                 Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(44.dp).clip(CircleShape).clickable { nav.back() }, contentAlignment = Alignment.Center) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回", tint = Color.White)
@@ -227,8 +243,8 @@ fun PhonePlayer(r: Route.Player) {
                             .clickable {
                                 touch()
                                 ps.save()
-                                castTitleToTv(castScope, nav, t, ps.epNumber, ps.epName, ps.here()) {
-                                    ps.player.pause()
+                                castTitleToTv(scope, nav, t, ps.epNumber, ps.epName, ps.here()) {
+                                    ps.setPlayWhenReady(false)
                                 }
                             }
                             .padding(horizontal = 12.dp, vertical = 7.dp),
@@ -262,7 +278,7 @@ fun PhonePlayer(r: Route.Player) {
                             value = if (dur > 0) pos.toFloat() / dur else 0f,
                             onValueChange = { v -> if (dur > 0) { dragPos = v * ps.durMs; touch() } },
                             onValueChangeFinished = {
-                                dragPos?.let { d -> ps.seekBy(((d.toLong() - ps.player.currentPosition) / 1000).toInt()) }
+                                dragPos?.let { d -> ps.seekTo(d.toLong()) }
                                 dragPos = null
                             },
                             enabled = dur > 0,
@@ -339,7 +355,7 @@ internal fun FullScreenLandscape(activity: Activity?) {
 
 /** 单击、双击、左右拖进度、上下调亮度音量 */
 @Composable
-private fun GestureLayer(ps: PlaySession, locked: Boolean, activity: Activity?, onTap: () -> Unit, onGesture: (String?) -> Unit) {
+private fun GestureLayer(ps: PlaySession, locked: Boolean, activity: Activity?, onTap: () -> Unit, onGesture: (String?, Boolean) -> Unit) {
     val ctx = LocalContext.current
     val audio = remember { ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     Box(
@@ -349,10 +365,11 @@ private fun GestureLayer(ps: PlaySession, locked: Boolean, activity: Activity?, 
                     onTap = { onTap() },
                     onDoubleTap = if (locked) null else { o ->
                         val w = size.width
+                        val canSeek = ps.phase == PlaySession.Phase.PLAY && ps.durMs > 0
                         when {
-                            o.x < w / 3f -> { ps.seekBy(-10); onGesture("后退 10 秒") }
-                            o.x > w * 2 / 3f -> { ps.seekBy(10); onGesture("前进 10 秒") }
-                            else -> ps.togglePlay()
+                            o.x < w / 3f && canSeek -> { ps.seekBy(-10); onGesture("后退 10 秒", true) }
+                            o.x > w * 2 / 3f && canSeek -> { ps.seekBy(10); onGesture("前进 10 秒", true) }
+                            o.x in (w / 3f)..(w * 2 / 3f) -> ps.togglePlay()
                         }
                     },
                 )
@@ -378,10 +395,10 @@ private fun GestureLayer(ps: PlaySession, locked: Boolean, activity: Activity?, 
                         vol = audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat()
                     },
                     onDragEnd = {
-                        if (mode == 1 && ps.durMs > 0) ps.seekBy(((target - ps.player.currentPosition) / 1000).toInt())
-                        onGesture(null)
+                        if (mode == 1 && ps.phase == PlaySession.Phase.PLAY && ps.durMs > 0) ps.seekTo(target)
+                        onGesture(null, false)
                     },
-                    onDragCancel = { onGesture(null) },
+                    onDragCancel = { onGesture(null, false) },
                 ) { change, d ->
                     change.consume()
                     dx += d.x; dy += d.y
@@ -392,22 +409,22 @@ private fun GestureLayer(ps: PlaySession, locked: Boolean, activity: Activity?, 
                     when (mode) {
                         1 -> {
                             val dur = ps.durMs
-                            if (dur <= 0) return@detectDragGestures
+                            if (ps.phase != PlaySession.Phase.PLAY || dur <= 0) return@detectDragGestures
                             // 整屏宽 = 3 分钟（短片按片长算）
                             val span = minOf(dur, 180_000L)
                             target = (startMs + (dx / size.width * span).toLong()).coerceIn(0, dur)
                             val diff = (target - startMs) / 1000
-                            onGesture("${if (diff >= 0) "+" else "-"}${fmtTime(abs(diff).toInt())}   ${fmtTime((target / 1000).toInt())} / ${fmtTime((dur / 1000).toInt())}")
+                            onGesture("${if (diff >= 0) "+" else "-"}${fmtTime(abs(diff).toInt())}   ${fmtTime((target / 1000).toInt())} / ${fmtTime((dur / 1000).toInt())}", false)
                         }
                         2 -> {
                             val b = (bright - dy / size.height).coerceIn(0.02f, 1f)
                             activity?.window?.let { w -> w.attributes = w.attributes.apply { screenBrightness = b } }
-                            onGesture("亮度 ${(b * 100).toInt()}%")
+                            onGesture("亮度 ${(b * 100).toInt()}%", false)
                         }
                         3 -> {
                             val v = (vol - dy / size.height * maxVol * 1.2f).coerceIn(0f, maxVol.toFloat())
                             audio.setStreamVolume(AudioManager.STREAM_MUSIC, v.toInt(), 0)
-                            onGesture("音量 ${(v / maxVol * 100).toInt()}%")
+                            onGesture("音量 ${(v / maxVol * 100).toInt()}%", false)
                         }
                     }
                 }
@@ -489,13 +506,15 @@ private fun LinePanel(ps: PlaySession, pos: Int, pick: (PlayLine) -> Unit) {
     val cur = ps.line
     val lines = Lines.ordered(set, cur?.key, emptyList())
     PanelTitle("线路", (if (lines.isEmpty() && !set.done) "正在找线路…" else "找到 ${lines.size} 条") + (if (!set.done) " · 还在搜 ${set.searched}/${set.total}" else " · ${set.total} 个站点") + " · 片源「${Sources.name}」")
-    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth().clickable { Prefs.autoLine = !Prefs.autoLine }.padding(horizontal = 20.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Column(Modifier.weight(1f)) {
             Tx("自动换线路", 14.sp)
             Tx("解析不出、出错或卡住 20 秒换下一条", 11.sp, Palette.T3)
         }
-        var auto by remember { mutableStateOf(Prefs.autoLine) }
-        PhoneSwitch(auto) { auto = it; PlayerPrefs.autoLine = it }
+        PhoneSwitch(Prefs.autoLine) { Prefs.autoLine = it }
     }
     LazyColumn(Modifier.fillMaxWidth().padding(top = 6.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
         items(lines, key = { it.key }) { l ->
@@ -536,12 +555,9 @@ private fun SpeedPanel(ps: PlaySession) {
         }
     }
     Tx("声音", 17.sp, weight = FontWeight.Bold, modifier = Modifier.padding(start = 20.dp, top = 22.dp, bottom = 6.dp))
-    var night by remember { mutableStateOf(PlayerPrefs.nightVolume) }
-    var level by remember { mutableStateOf(PlayerPrefs.levelLines) }
-    var dialog by remember { mutableStateOf(PlayerPrefs.dialogBoost) }
-    SoundRow("夜间音量", "压缩响度差：爆炸声不炸，对白不小", night) { night = it; PlayerPrefs.nightVolume = it }
-    SoundRow("线路间音量统一", "换线路、换集时音量保持一致", level) { level = it; PlayerPrefs.levelLines = it }
-    SoundRow("对白增强", "人声频段略微提亮", dialog) { dialog = it; PlayerPrefs.dialogBoost = it }
+    SoundRow("夜间音量", "压缩响度差：爆炸声不炸，对白不小", PlayerPrefs.nightVolume) { PlayerPrefs.nightVolume = it }
+    SoundRow("线路间音量统一", "换线路、换集时音量保持一致", PlayerPrefs.levelLines) { PlayerPrefs.levelLines = it }
+    SoundRow("对白增强", "人声频段略微提亮", PlayerPrefs.dialogBoost) { PlayerPrefs.dialogBoost = it }
 }
 
 @Composable

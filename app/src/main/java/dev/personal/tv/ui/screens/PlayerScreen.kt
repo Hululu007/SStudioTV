@@ -110,16 +110,16 @@ private val SPEEDS = listOf(1f, 1.25f, 1.5f, 2f, 0.75f)
 
 /**
  * 播放页：Media3 真播放，线路来自多源合并（[Lines]）。
- * - 无控制栏时：OK 暂停 / 继续（同时露出控制栏，还在加载时只露控制栏），上下 呼出控制栏，左 后退、右 快进（点一下 ±10 秒；按住预览目标位置、松手才跳一次；直播不能跳）；
- *   还没出画面（解析中、播放失败）时右键打开线路面板。有画面时换线路在控制栏的「线路」里
- * - 控制栏 5 秒无操作自动收起；返回键逐层收起，最后退出播放。
+ * - 无控制栏时：OK 暂停 / 继续（同时露出控制栏，暂停时不自动收起；还在加载时只露控制栏），上下 呼出控制栏，菜单键直接打开线路面板，
+ *   左 后退、右 快进（点一下 ±10 秒；按住预览目标位置、松手才跳一次；直播不能跳）；还没出画面（解析中、播放失败）时右键或菜单键打开线路面板。
+ * - 播放中控制栏 5 秒无操作自动收起；返回键逐层收起（暂停时按返回可收起控制栏看清画面），最后退出播放。
  */
 @OptIn(UnstableApi::class)
 @Composable
 fun PlayerScreen(r: Route.Player) {
     val nav = LocalNav.current
     val ctx = LocalContext.current
-    val t = Catalog.get(r.id) ?: return
+    val t = Catalog.get(r.id) ?: run { MissingTitleFallback(nav::back); return }
     val scope = rememberCoroutineScope()
     val ps = remember { PlaySession(ctx, t, r.ep, r.epName, scope, selected = r.selected, resumeAtMs = r.resumeAtMs) }
     DisposableEffect(Unit) { onDispose { ps.release() } }
@@ -153,8 +153,8 @@ fun PlayerScreen(r: Route.Player) {
     // 按主页键、进屏保：暂停（不然在后台接着出声）；回来时停在暂停、把控制条亮出来
     OnAppHidden(onHide = { cancelSeek(); ps.onHidden() }, onShow = { ps.onShown(); controls = true })
     LaunchedEffect(ps.notice) { ps.notice?.let { nav.toast(it); ps.notice = null } }
-    LaunchedEffect(controls, lastInput, sheet, strip) {
-        if (controls && !sheet && !strip) { delay(5000); controls = false }
+    LaunchedEffect(controls, lastInput, sheet, strip, ps.playing, holding) {
+        if (controls && !sheet && !strip && ps.playing && !holding) { delay(5000); controls = false }
     }
     // 手势进行中画面没了、弹了面板、出错等：丢弃预览，不提交
     LaunchedEffect(seekOk) { if (!seekOk) cancelSeek() }
@@ -217,9 +217,36 @@ fun PlayerScreen(r: Route.Player) {
                 }
                 true
             } else when (it.key) {
-                Key.MediaPlayPause -> { if (up) ps.togglePlay(); true }
+                Key.Menu -> {
+                    if (down && it.nativeKeyEvent.repeatCount == 0) {
+                        if (sheet) {
+                            sheet = false
+                        } else {
+                            cancelSeek()
+                            controls = false
+                            strip = false
+                            ps.discover()
+                            sheet = true
+                        }
+                    }
+                    true
+                }
+                Key.MediaPlayPause -> {
+                    if (up) {
+                        val wasPlaying = ps.playing
+                        ps.togglePlay()
+                        if (wasPlaying && !sheet && !strip) controls = true
+                    }
+                    true
+                }
                 Key.MediaPlay -> { if (up && !ps.playing) ps.togglePlay(); true }
-                Key.MediaPause -> { if (up && ps.playing) ps.togglePlay(); true }
+                Key.MediaPause -> {
+                    if (up && ps.playing) {
+                        ps.togglePlay()
+                        if (!sheet && !strip) controls = true
+                    }
+                    true
+                }
                 Key.MediaFastForward, Key.MediaRewind -> true
                 Key.MediaNext -> { if (up && t.isEpisodic) ps.playNext(); true }
                 else -> false
@@ -251,7 +278,7 @@ fun PlayerScreen(r: Route.Player) {
                 T(st, 13.sp, Palette.T1, FontWeight.SemiBold)
                 ps.detail()?.let { T(it, 10.5.sp, Palette.T2, modifier = Modifier.padding(top = 6.dp)) }
                 if (ps.set.lines.isNotEmpty() || !ps.discovered) {
-                    T(if (hasPicture) "控制栏的「线路」里可以手动选" else "按右键可以手动选线路", 9.5.sp, Palette.T3, modifier = Modifier.padding(top = 4.dp))
+                    T(if (hasPicture) "按菜单键或在控制栏里手动选线路" else "按右键或菜单键可以手动选线路", 9.5.sp, Palette.T3, modifier = Modifier.padding(top = 4.dp))
                 }
             }
         }
@@ -266,7 +293,7 @@ fun PlayerScreen(r: Route.Player) {
             ) {
                 T("播放不了", 15.sp, Palette.Bad, FontWeight.Bold)
                 T(it, 11.sp, Palette.T2, lines = 3, lineHeight = 17.sp, modifier = Modifier.padding(top = 6.dp))
-                T("OK：重试  ·  右键：线路面板  ·  " + (if (ps.loginRequired) "下：去登录网盘  ·  " else "") + "返回：退出", 9.5.sp, Palette.T3, modifier = Modifier.padding(top = 10.dp))
+                T("OK：重试  ·  右键/菜单：换线路  ·  " + (if (ps.loginRequired) "下：去登录网盘  ·  " else "") + "返回：退出", 9.5.sp, Palette.T3, modifier = Modifier.padding(top = 10.dp))
             }
         }
         if (ps.askContinue && ps.fail == null) {
@@ -538,8 +565,7 @@ private fun SheetRow(
         val fg = if (f) Palette.Bg else Palette.T1
         Row(
             Modifier.fillMaxWidth().heightIn(min = 44.dp).background(if (f) Color.White else Color.Transparent)
-                .padding(horizontal = 13.dp)
-                .then(if (dim && !f) Modifier.drawBehind { } else Modifier),
+                .padding(horizontal = 13.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {

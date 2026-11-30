@@ -9,12 +9,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -96,8 +99,28 @@ import dev.personal.tv.ui.components.remembered
 import dev.personal.tv.ui.theme.Dimens
 import dev.personal.tv.ui.theme.Palette
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 private val Bg = Palette.Bg
+
+/** 片库中找不到目标影片时的居中兜底页（电视端），避免静默黑屏 */
+@Composable
+internal fun MissingTitleFallback(onBack: () -> Unit) {
+    val backReq = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching { backReq.requestFocus() }
+    }
+    Box(Modifier.fillMaxSize().background(Bg), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            T("找不到这部片", 16.sp, Palette.T1, FontWeight.SemiBold)
+            T("片库中暂无这条记录，可能已被清理或片源已切换。", 11.sp, Palette.T3)
+            PillButton(onBack, Modifier.padding(top = 4.dp).focusRequester(backReq), primary = true) { fg ->
+                T("返回", 13.sp, fg, FontWeight.SemiBold)
+            }
+        }
+    }
+}
 
 /**
  * 详情页分两屏：
@@ -109,7 +132,7 @@ private val Bg = Palette.Bg
 fun DetailScreen(r: Route.Detail) {
     val nav = LocalNav.current
     val ctx = LocalContext.current
-    val t = Catalog.get(r.id) ?: return
+    val t = Catalog.get(r.id) ?: run { MissingTitleFallback(nav::back); return }
     // 进详情就补全豆瓣信息、开始找线路；热度和找类似不急，后面慢慢来
     // 换了片源回来也要重新找
     LaunchedEffect(r.id, dev.personal.tv.source.Sources.url) {
@@ -123,7 +146,6 @@ fun DetailScreen(r: Route.Detail) {
     val mem = nav.mem(r.key)
     val p = Store.progress[t.id]
     val scroll = rememberScrollState()
-    val scope = rememberCoroutineScope()
     val playReq = remember { FocusRequester() }
     val epReq = remember { FocusRequester() }
     val simReq = remember { FocusRequester() }
@@ -154,8 +176,10 @@ fun DetailScreen(r: Route.Detail) {
     BackHandler(enabled = inSec2) { runCatching { playReq.requestFocus() } }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
+        val density = LocalDensity.current
         val pageH = maxHeight
-        val pagePx = with(LocalDensity.current) { pageH.toPx() }
+        val pagePx = with(density) { pageH.toPx() }
+        val infoWidth = minOf(610.dp, (maxWidth - Dimens.SafeH * 2 - 210.dp - 32.dp).coerceAtLeast(360.dp))
 
         // 背景：低分辨率海报放大模糊，避免 4K 电视整屏 RenderEffect 占大内存
         Backdrop(
@@ -165,16 +189,36 @@ fun DetailScreen(r: Route.Detail) {
             silhouette = false, alignment = Alignment.Center, soft = true,
         )
 
-        // 字放大以后简介、按钮变高：分集那一行跟在按钮下面，不压上去
+        // 字放大以后简介、按钮变高：分集那一行跟在按钮下面，第一屏跟着长高，第二屏精确对齐到第一屏底边
         var infoH by remember { mutableIntStateOf(0) }
-        val epTop = maxOf(395.dp, with(LocalDensity.current) { infoH.toDp() } + 58.dp)
+        var epH by remember { mutableIntStateOf(0) }
+        var sec1Focus by remember { mutableStateOf(false) }
+        val showEps = hasEpisodes(t, ref)
+        val infoBottom = 46.dp + with(density) { infoH.toDp() }
+        val epTop = maxOf(395.dp, infoBottom + 12.dp)
+        val sec1H = if (showEps) {
+            maxOf(pageH, epTop + maxOf(125.dp, with(density) { epH.toDp() } + 52.dp))
+        } else {
+            maxOf(pageH, infoBottom + 60.dp)
+        }
+        val sec1Px = with(density) { sec1H.toPx() }
+
+        LaunchedEffect(inSec2, epFocus, showEps, sec1Focus, sec1Px, pagePx) {
+            val target = when {
+                inSec2 -> sec1Px.roundToInt()
+                showEps && epFocus -> (sec1Px - pagePx).coerceAtLeast(0f).roundToInt()
+                sec1Focus -> 0
+                else -> return@LaunchedEffect
+            }
+            if (scroll.value != target) scroll.animateScrollTo(target)
+        }
+
         NoScroll {
             Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
                 // ---------------- 第一屏 ----------------
                 Box(
-                    // 字很大时第一屏放不下分集和底下的提示，跟着长高
-                    Modifier.fillMaxWidth().height(maxOf(pageH, epTop + 125.dp))
-                        .onFocusChanged { if (it.hasFocus) scope.launch { scroll.animateScrollTo(0) } },
+                    Modifier.fillMaxWidth().height(sec1H)
+                        .onFocusChanged { sec1Focus = it.hasFocus },
                 ) {
                     Box(
                         Modifier.fillMaxSize().drawBehind {
@@ -184,11 +228,11 @@ fun DetailScreen(r: Route.Detail) {
                     )
                     PosterArt(
                         t, if (t.name.length > 4) 20.sp else 26.sp,
-                        Modifier.offset(x = 702.dp, y = 48.dp).size(210.dp, 315.dp)
+                        Modifier.align(Alignment.TopEnd).padding(top = 48.dp, end = Dimens.SafeH).size(210.dp, 315.dp)
                             .shadow(24.dp, RoundedCornerShape(10.dp)),
                         bottomPadding = 24.dp,
                     )
-                    Column(Modifier.padding(start = Dimens.SafeH, top = 46.dp).width(610.dp).onSizeChanged { infoH = it.height }) {
+                    Column(Modifier.padding(start = Dimens.SafeH, top = 46.dp).width(infoWidth).onSizeChanged { infoH = it.height }) {
                         DisplayTitle(t.name, 48.sp, spacing = 0.08f)
                         T(
                             listOf(t.origName, if (t.year > 0) "${t.year}" else "", t.region).filter { it.isNotEmpty() }.joinToString(" · "),
@@ -206,13 +250,17 @@ fun DetailScreen(r: Route.Detail) {
                                 if (t.cast.isNotEmpty()) T("主演 " + t.cast.joinToString(" / "), 10.5.sp, Palette.T3)
                             }
                         }
-                        T(t.desc.ifEmpty { if (t.full) "" else "正在从豆瓣取简介…" }, 11.5.sp, Palette.T2, lines = 2, lineHeight = 19.sp, modifier = Modifier.padding(top = 8.dp).width(500.dp))
+                        T(t.desc.ifEmpty { if (t.full) "" else "正在从豆瓣取简介…" }, 11.5.sp, Palette.T2, lines = 2, lineHeight = 19.sp, modifier = Modifier.padding(top = 8.dp).widthIn(max = minOf(500.dp, infoWidth)))
                         Buttons(t, p, ref, mem, r, playReq, epReq, simReq, linesReq, { ep, name -> browseN = ep; browseName = name }, Modifier.padding(top = 14.dp))
                     }
-                    if (hasEpisodes(t, ref)) {
+                    if (showEps) {
                         val ranking = Lines.get(t.id)?.ranking
                         val versions = remember(ranking, t.id) { Lines.versions(Lines.get(t.id), t.name) }
-                        EpisodeRow(t, p, ref, epReq, mem, Modifier.padding(top = epTop).onFocusChanged { epFocus = it.hasFocus }, versions = versions) { ep, name -> nav.play(t.id, ep, name) }
+                        EpisodeRow(
+                            t, p, ref, epReq, mem,
+                            Modifier.padding(top = epTop).onSizeChanged { epH = it.height }.onFocusChanged { epFocus = it.hasFocus },
+                            versions = versions,
+                        ) { ep, name -> nav.play(t.id, ep, name) }
                     }
                     Row(
                         Modifier.align(Alignment.BottomStart).padding(start = Dimens.SafeH, bottom = 18.dp),
@@ -225,15 +273,12 @@ fun DetailScreen(r: Route.Detail) {
 
                 // ---------------- 第二屏 ----------------
                 Box(
-                    Modifier.fillMaxWidth().height(pageH)
-                        .onFocusChanged {
-                            inSec2 = it.hasFocus
-                            if (it.hasFocus) scope.launch { scroll.animateScrollTo(pagePx.toInt()) }
-                        }
+                    Modifier.fillMaxWidth().heightIn(min = pageH)
+                        .onFocusChanged { inSec2 = it.hasFocus }
                         .drawBehind { drawRect(Brush.verticalGradient(0f to Bg.copy(alpha = 0.7f), 0.6f to Bg, 1f to Bg)) },
                 ) {
-                    MiniHead(t, p, Modifier.padding(start = Dimens.SafeH, top = 24.dp))
-                    Column(Modifier.padding(top = 66.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 24.dp)) {
+                        MiniHead(t, p, Modifier.padding(start = Dimens.SafeH, end = Dimens.SafeH, bottom = 14.dp))
                         WorthIt(t, mem)
                         Similar(t, mem, r.similar, simReq)
                     }
@@ -309,6 +354,7 @@ private fun DoubanBox(t: Title, modifier: Modifier) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Buttons(
     t: Title, p: Progress?, ref: PlayLine?, mem: FocusMemory, r: Route.Detail,
@@ -326,7 +372,7 @@ private fun Buttons(
     val ep = tg?.ep ?: p!!.ep
     val epName = if (tg != null) tg.name else p!!.epName
     val epLabel = tg?.text(t) ?: p!!.epText(t.name)
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+    FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(9.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val (label, small) = when {
             dev.personal.tv.source.Sources.empty -> "先添加片源" to null
             n == 0 && searching -> "正在找线路" to set?.let { if (it.total > 0) "${it.searched}/${it.total}" else null }

@@ -44,6 +44,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -68,6 +70,7 @@ import dev.personal.tv.link.LinkQr
 import dev.personal.tv.link.PlaybackState
 import dev.personal.tv.link.SourcesResponse
 import dev.personal.tv.link.TvLinkClient
+import dev.personal.tv.source.Eps
 import dev.personal.tv.ui.LocalNav
 import dev.personal.tv.ui.Navigator
 import dev.personal.tv.ui.theme.Palette
@@ -115,17 +118,29 @@ fun PhoneTvRemote() {
     var showSources by remember { mutableStateOf(false) }
     var showEpisodes by remember { mutableStateOf(false) }
     var showLines by remember { mutableStateOf(false) }
+    var foreground by remember { mutableStateOf(true) }
+
+    dev.personal.tv.ui.components.OnAppHidden(
+        onHide = {
+            foreground = false
+            TvLinkClient.stopDiscovery()
+        },
+        onShow = {
+            foreground = true
+            TvLinkClient.startDiscovery(ctx)
+        },
+    )
 
     DisposableEffect(Unit) {
         TvLinkClient.startDiscovery(ctx)
         onDispose { TvLinkClient.stopDiscovery() }
     }
 
-    LaunchedEffect(tv?.deviceId) {
-        if (tv == null) return@LaunchedEffect
+    LaunchedEffect(tv?.deviceId, foreground) {
+        if (tv == null || !foreground) return@LaunchedEffect
         while (true) {
-            TvLinkClient.refreshStatus()
-            delay(1500)
+            val ok = TvLinkClient.refreshStatus().isSuccess
+            delay(if (ok) 1500L else 5000L)
         }
     }
 
@@ -307,9 +322,10 @@ fun PhoneTvRemote() {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    val activeIdx = activeEpisodeIndex(pb)
                     pb.episodes.forEach { ep ->
-                        val active = (pb.epName != null && pb.epName == ep.name) || (pb.epName == null && pb.ep == ep.index)
-                        Pill(ep.name, active) {
+                        val active = activeIdx == ep.index
+                        Pill(ep.name, active, strong = true) {
                             showEpisodes = false
                             sendCmd(ControlRequest("select_ep", ep = ep.index, epName = ep.name))
                         }
@@ -373,7 +389,38 @@ private fun NowPlayingCard(
 ) {
     var dragging by remember { mutableStateOf(false) }
     var dragFrac by remember { mutableFloatStateOf(0f) }
-    val frac = if (dragging) dragFrac else if (pb.durMs > 0) (pb.posMs.toFloat() / pb.durMs).coerceIn(0f, 1f) else 0f
+    // 松手发送 seek_to / 点击 ±15s 后短暂保留乐观进度，防止网络往返期间滑块回弹再跳回
+    var pendingSeekMs by remember { mutableStateOf<Long?>(null) }
+    var pendingBaselinePosMs by remember { mutableLongStateOf(-1L) }
+    var pendingSeekSeq by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(pb.titleId, pb.ep, pb.epName) {
+        dragging = false
+        pendingSeekMs = null
+    }
+    LaunchedEffect(pb.posMs) {
+        val target = pendingSeekMs ?: return@LaunchedEffect
+        if (seekCaughtUp(pb.posMs, pendingBaselinePosMs, target)) {
+            pendingSeekMs = null
+        }
+    }
+    LaunchedEffect(pendingSeekSeq) {
+        if (pendingSeekMs == null) return@LaunchedEffect
+        delay(1_500L)
+        pendingSeekMs = null
+    }
+
+    val shownPos = when {
+        dragging && pb.durMs > 0 -> (dragFrac * pb.durMs).toLong()
+        pendingSeekMs != null && pb.durMs > 0 -> pendingSeekMs!!.coerceIn(0L, pb.durMs)
+        else -> pb.posMs
+    }
+    val frac = when {
+        dragging -> dragFrac
+        pb.durMs > 0 -> (shownPos.toFloat() / pb.durMs).coerceIn(0f, 1f)
+        else -> 0f
+    }
+    val activeEpIdx = activeEpisodeIndex(pb) ?: pb.ep
 
     Card {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -408,10 +455,20 @@ private fun NowPlayingCard(
                     onValueChange = {
                         dragging = true
                         dragFrac = it
+                        if (pendingSeekMs != null) {
+                            pendingSeekMs = null
+                            pendingSeekSeq++
+                        }
                     },
                     onValueChangeFinished = {
                         dragging = false
-                        if (pb.durMs > 0) onSeekTo((dragFrac * pb.durMs).toLong())
+                        if (pb.durMs > 0) {
+                            val targetMs = (dragFrac * pb.durMs).toLong().coerceIn(0L, pb.durMs)
+                            pendingBaselinePosMs = pb.posMs
+                            pendingSeekMs = targetMs
+                            pendingSeekSeq++
+                            onSeekTo(targetMs)
+                        }
                     },
                     colors = SliderDefaults.colors(
                         thumbColor = Color.White,
@@ -420,7 +477,6 @@ private fun NowPlayingCard(
                     ),
                 )
                 Row(Modifier.fillMaxWidth()) {
-                    val shownPos = if (dragging && pb.durMs > 0) (dragFrac * pb.durMs).toLong() else pb.posMs
                     Tx(formatDuration(shownPos), 11.5.sp, Palette.T3)
                     Spacer(Modifier.weight(1f))
                     Tx(formatDuration(pb.durMs), 11.5.sp, Palette.T3)
@@ -429,16 +485,32 @@ private fun NowPlayingCard(
 
             // 主播控
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                RemoteBtn("−15s", Modifier.weight(1f)) { onSeekBy(-15) }
+                RemoteBtn("−15s", Modifier.weight(1f)) {
+                    if (pb.durMs > 0) {
+                        val base = pendingSeekMs ?: pb.posMs
+                        pendingBaselinePosMs = pb.posMs
+                        pendingSeekMs = (base - 15_000L).coerceIn(0L, pb.durMs)
+                        pendingSeekSeq++
+                    }
+                    onSeekBy(-15)
+                }
                 BigButton(Modifier.weight(1.4f), primary = true, height = 44.dp, onClick = onTogglePlay) { fg ->
                     Tx(if (pb.playing) "暂停" else "播放", 15.sp, fg, FontWeight.Bold)
                 }
-                RemoteBtn("+15s", Modifier.weight(1f)) { onSeekBy(15) }
+                RemoteBtn("+15s", Modifier.weight(1f)) {
+                    if (pb.durMs > 0) {
+                        val base = pendingSeekMs ?: pb.posMs
+                        pendingBaselinePosMs = pb.posMs
+                        pendingSeekMs = (base + 15_000L).coerceIn(0L, pb.durMs)
+                        pendingSeekSeq++
+                    }
+                    onSeekBy(15)
+                }
             }
 
             // 集数 & 线路
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                RemoteBtn("上一集", Modifier.weight(1f), enabled = pb.ep > 1, onClick = onPrevEp)
+                RemoteBtn("上一集", Modifier.weight(1f), enabled = activeEpIdx > 1, onClick = onPrevEp)
                 RemoteBtn("下一集", Modifier.weight(1f), enabled = pb.nextName != null, onClick = onNextEp)
                 RemoteBtn("选集", Modifier.weight(1f), enabled = pb.episodes.size > 1, onClick = onEpisodes)
                 RemoteBtn("换线路", Modifier.weight(1f), onClick = onLines)
@@ -841,3 +913,27 @@ private fun formatDuration(ms: Long): String {
     val s = sec % 60
     return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
 }
+
+/**
+ * 解析远程选集列表中当前播放分集的 1-based 序号（[dev.personal.tv.link.EpSummary.index]）：
+ * 1. 若 `pb.epName != null`：优先匹配「index 与名称同时一致」的项，避免同名分集（如多期「加更版」）同时高亮；
+ * 2. 兼容旧版电视端发送豆瓣集号导致序号偏移的场景，回退按精确名称 / 规范化集名匹配；
+ * 3. 若仍未命中且 `pb.ep` 在列表内，则按序号兜底。
+ */
+internal fun activeEpisodeIndex(pb: PlaybackState): Int? {
+    if (pb.episodes.isEmpty()) return null
+    val byIndex = pb.episodes.firstOrNull { it.index == pb.ep }
+    val name = pb.epName
+    if (name != null) {
+        if (byIndex != null && byIndex.name == name) return byIndex.index
+        pb.episodes.firstOrNull { it.name == name }?.let { return it.index }
+        if (byIndex != null && Eps.same(byIndex.name, name, pb.titleName)) return byIndex.index
+        pb.episodes.firstOrNull { Eps.same(it.name, name, pb.titleName) }?.let { return it.index }
+        return byIndex?.index
+    }
+    return byIndex?.index
+}
+
+/** 服务端返回的播放进度是否已追上手机端乐观 seek 目标（允许关键帧对齐与播控延迟误差） */
+internal fun seekCaughtUp(serverPosMs: Long, baselinePosMs: Long, targetMs: Long, toleranceMs: Long = 3_000L): Boolean =
+    serverPosMs != baselinePosMs && kotlin.math.abs(serverPosMs - targetMs) <= toleranceMs
