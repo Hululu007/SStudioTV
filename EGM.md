@@ -1,0 +1,31 @@
+# SStudioTV (`tvbox-ui`) Blueprint
+
+## System Overview
+SStudioTV is a dual-mode Android TV (Compose for TV, 960x540 logical canvas) and phone/tablet (Material 3 touch UI) video player shell that separates discovery from playback: Douban supplies catalog metadata, search, and recommendations (`dev.personal.tv.data`), while user-supplied TVBox / YingShiCang configs supply VOD sites, parsers, and live playlists (`dev.personal.tv.source`). Untrusted third-party CatVod DEX/JAR spiders run isolated in a dedicated `:spider` process over Binder AIDL (`dev.personal.tv.spider`, `com.github.catvod.crawler`), Media3 ExoPlayer handles VOD/live playback with real-time PCM loudness DSP (`dev.personal.tv.audio`) and playback-prioritized caching/offline downloads (`dev.personal.tv.media`), and a serverless LAN JSON/HTTP + mDNS service (`dev.personal.tv.link`) connects phones and TVs for casting, remote control, remote source management, and bidirectional record sync.
+
+## Subdirectories & System Boundaries
+- `app`: [Android Application Module](./app/EGM.md) — Gradle application module housing all production AIDL IPC contracts ([app/src/main/aidl/EGM.md](./app/src/main/aidl/EGM.md)) and Kotlin/Java packages ([app/src/main/java/EGM.md](./app/src/main/java/EGM.md)):
+  - [Application Core](./app/src/main/java/dev/personal/tv/EGM.md) — Process-scoped bootstrap (`App`) and TV/phone activity lifecycle (`MainActivity`).
+  - [Data](./app/src/main/java/dev/personal/tv/data/EGM.md) — Domain models, Douban client/disk cache, `Catalog`, `Store`, `Prefs`, `SearchIndex`, `SearchQuery`, `Pinyin`, `Resume`, and `Stills`.
+  - [Source](./app/src/main/java/dev/personal/tv/source/EGM.md) — Config decoding, CMS/XML/JAR site adapters, cross-source merging, line aggregation/ranking, cold resume, parsing/WebView sniffing, live TV, cloud-drive login tracking, and self-updater.
+  - [Spider](./app/src/main/java/dev/personal/tv/spider/EGM.md) & [AIDL ISpiderHost](./app/src/main/aidl/dev/personal/tv/spider/EGM.md) & [CatVod ABI](./app/src/main/java/com/github/catvod/crawler/EGM.md) — Out-of-process `:spider` runtime, resilient Binder client, plugin settings activity, and hidden-API Toast silencer.
+  - [Link](./app/src/main/java/dev/personal/tv/link/EGM.md) — Serverless LAN v1 HTTP/JSON + mDNS `_sstudiotv._tcp.` protocol, HMAC-SHA256 host proof, rate-limited `LinkRouter`, `TvLinkServer`, and `TvLinkClient`.
+  - [Media](./app/src/main/java/dev/personal/tv/media/EGM.md) — Main-process Media3 LRU playback cache, offline download cache/service (`DlService`), and `PriorityTaskManager` starvation arbitration.
+  - [Audio](./app/src/main/java/dev/personal/tv/audio/EGM.md) — Real-time PCM dialogue EQ, slow AGC, night compressor, and limiter (`LoudnessDsp`, `AudioFx`).
+  - [UI](./app/src/main/java/dev/personal/tv/ui/EGM.md) — Shared `Navigator`/`Route` stack, TV screens ([screens](./app/src/main/java/dev/personal/tv/ui/screens/EGM.md)), phone UI ([phone](./app/src/main/java/dev/personal/tv/ui/phone/EGM.md)), shared components ([components](./app/src/main/java/dev/personal/tv/ui/components/EGM.md)), and theme ([theme](./app/src/main/java/dev/personal/tv/ui/theme/EGM.md)).
+
+## Global Invariants
+- **Process Boundary (`:spider` vs. Main)**: Third-party DEX/JAR spiders, `LocalServer` (ports 9978..9998), `QuietToasts`, and `PluginSettingsActivity` run exclusively inside `:spider` with a separate WebView data directory suffix; `Catalog`, `Store`, `MediaCache`, `Downloads`, `Sources`, and `TvLinkServer`/`TvLinkClient` initialize only in the main process (`[App.kt:App.onCreate]`).
+- **Binary ABI & No Obfuscation**: Release builds keep `isMinifyEnabled = false` and preserve exact `com.github.catvod.crawler.{Spider,SpiderApi,SpiderDebug}` signatures plus host `okhttp3`/`gson` classes so external plugin JARs remain binary-compatible.
+- **Single Active Hardware Decoder & Playback Priority**: Full-screen playback routes bypass `Crossfade` under `key(current.key)` (`[AppNav.kt:AppNav]`, `[PhoneApp.kt:PhoneApp]`); active playback claims `C.PRIORITY_PLAYBACK` via `MediaCache.playerHungry()` and pauses new spider searches via `Lines.yieldTo()`, while background `prefetch()` disables WebView sniffing (`allowWebSniff = false`).
+- **Power-Loss-Safe Persistence & Backup Isolation**: Critical JSON stores (`catalog.json`, `store.json`, `search-index.json`, `link-auth.json`) write to `.tmp`, flush, `fd.sync()`, and atomically rename; backup/extraction rules exclude `lan-token`, `link-auth.json`, `last-crash.txt`, `tv_link_client.xml`, and `sources.xml`.
+- **LAN Security Boundaries**: `LocalServer` rejects non-loopback traffic unless matching `/<LanToken>/proxy?do=pan`; `TvLinkServer` enforces bounded UTF-8 body reads (64 KiB / 2 MiB sync -> HTTP 413 with `Connection: close`), per-IP pairing rate limits (5/min), constant-time Bearer token auth, and HMAC-SHA256 `nonce` proof verification before `TvLinkClient` updates a paired TV's host/port.
+- **Self-Update Verification**: `Updater.verify()` requires matching `packageName`, strictly higher `versionCode`, and intersecting SHA-256 signing certificates against the installed APK.
+
+## Global Side Effects
+- **Local Storage & SharedPreferences**: Writes under `filesDir/` (`catalog.json`, `store.json`, `stills.json`, `search-index.json`, `cross-sites.json`, `lan-token`, `link-auth.json`, `last-crash.txt`, `douban/`, `configs/`), `cacheDir/` (`posters/`, `media/`, `jar/`, `spider-out/`, `update/`), external/internal `downloads/`, ExoPlayer SQLite `StandaloneDatabaseProvider`, and `SharedPreferences` (`prefs`, `audio`, `sources`, `live`, `plugin_notes`, `update`, `tv_link_client`).
+- **Network & LAN Sockets**: Outbound HTTP/HTTPS to Douban, user TVBox configs/sites/parsers, and GitHub Releases/mirrors; inbound TCP listeners in `LocalServer` (`9978..9998`), `Remote` (`9966..9976`), and `TvLinkServer` (`9981..9991`); Android `NsdManager` mDNS registration/discovery for `_sstudiotv._tcp.`.
+- **Android System Services**: `Media3` `ExoPlayer` / `DownloadService` (`DlService`), `AudioManager` stream volume, `WebView` + `CookieManager`, `FileProvider` APK install intents, `ActivityManager` process exit diagnostics, and hidden-API `Toast.sService` proxy in `:spider`.
+
+## System Verification
+- Run: `./gradlew testDebugUnitTest`
