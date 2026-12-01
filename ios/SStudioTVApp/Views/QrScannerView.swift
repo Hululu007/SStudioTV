@@ -20,7 +20,7 @@ public struct QrScannerView: UIViewControllerRepresentable {
 
     public func updateUIViewController(_ uiViewController: ScannerViewController, context: Context) {}
 
-    public final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    public final class ScannerViewController: UIViewController, @preconcurrency AVCaptureMetadataOutputObjectsDelegate {
         var onScanned: ((String) -> Void)?
         private let session = AVCaptureSession()
         private var previewLayer: AVCaptureVideoPreviewLayer?
@@ -41,8 +41,9 @@ public struct QrScannerView: UIViewControllerRepresentable {
             super.viewWillAppear(animated)
             didEmit = false
             if !session.isRunning {
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    self?.session.startRunning()
+                let captureSession = session
+                DispatchQueue.global(qos: .userInitiated).async {
+                    captureSession.startRunning()
                 }
             }
         }
@@ -95,18 +96,20 @@ public struct QrScannerView: UIViewControllerRepresentable {
             ])
         }
 
-        public func metadataOutput(
+        nonisolated public func metadataOutput(
             _ output: AVCaptureMetadataOutput,
             didOutput metadataObjects: [AVMetadataObject],
             from connection: AVCaptureConnection
         ) {
-            guard !didEmit,
-                  let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+            guard let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
                   let code = obj.stringValue,
                   !code.isEmpty else { return }
-            didEmit = true
-            session.stopRunning()
-            onScanned?(code)
+            Task { @MainActor [weak self] in
+                guard let self, !self.didEmit else { return }
+                self.didEmit = true
+                self.session.stopRunning()
+                self.onScanned?(code)
+            }
         }
     }
 }

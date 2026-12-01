@@ -2,4 +2,6 @@
 .swiftpm/
 *.xcodeproj/
 DerivedData/
+.derivedData/
+SStudioTVApp/Info.plist
 .DS_Store
