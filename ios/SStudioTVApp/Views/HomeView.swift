@@ -38,6 +38,7 @@ public struct HomeView: View {
             }
             .padding(.vertical, 12)
         }
+        .background(CinemaPalette.bg.ignoresSafeArea())
         .navigationTitle("SStudioTV")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -85,7 +86,8 @@ public struct HomeView: View {
             .disabled(appState.syncing)
         }
         .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .background(CinemaPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08), lineWidth: 1))
         .padding(.horizontal)
     }
 
@@ -121,6 +123,23 @@ public struct HomeView: View {
                             .frame(width: 156)
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            if appState.activeTv != nil {
+                                Button {
+                                    let posMs = progress.finishedEp ? -1 : Int64(progress.positionSec) * 1000
+                                    Task {
+                                        await appState.castToTv(title: title, ep: progress.ep, epName: progress.epName, posMs: posMs, action: "play")
+                                    }
+                                } label: {
+                                    Label("投到电视播放", systemImage: "tv")
+                                }
+                            }
+                            Button(role: .destructive) {
+                                appState.hideFromContinue(title.id)
+                            } label: {
+                                Label("从继续观看移除", systemImage: "eye.slash")
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal)
@@ -143,6 +162,23 @@ public struct HomeView: View {
                             PosterCard(title: item)
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            if appState.activeTv != nil {
+                                Button {
+                                    Task { await appState.castToTv(title: item, ep: 1, epName: nil, posMs: -1, action: "play") }
+                                } label: {
+                                    Label("投到电视播放", systemImage: "tv")
+                                }
+                            }
+                            Button {
+                                appState.toggleWish(item)
+                            } label: {
+                                Label(
+                                    appState.isWished(item.id) ? "移出想看" : "加入想看",
+                                    systemImage: appState.isWished(item.id) ? "bookmark.slash" : "bookmark"
+                                )
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal)
@@ -159,11 +195,20 @@ public struct DiscoverView: View {
     @State private var mediaType = "tv"
     @State private var sort = "U"
     @State private var selectedTag = ""
+    @State private var selectedRegion = ""
     @State private var results: [Title] = []
     @State private var loading = false
+    @State private var loadingMore = false
+    @State private var hasMore = true
     @State private var errorMsg: String?
 
+    private let sortOptions: [(code: String, label: String)] = [
+        ("U", "近期热门"),
+        ("S", "高分优先"),
+        ("R", "最新上线"),
+    ]
     private let tags = ["", "剧情", "悬疑", "喜剧", "科幻", "动画", "纪录片", "犯罪", "爱情"]
+    private let regions = ["", "华语", "欧美", "韩国", "日本"]
     private let columns = [GridItem(.adaptive(minimum: 104), spacing: 12)]
 
     public init() {}
@@ -175,28 +220,46 @@ public struct DiscoverView: View {
             }
 
             ScrollView {
-                if loading {
+                if loading && results.isEmpty {
                     ProgressView("正在找片…")
                         .frame(maxWidth: .infinity, minHeight: 200)
-                } else if let errorMsg {
-                    Text(errorMsg)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 48)
+                } else if let errorMsg, results.isEmpty {
+                    VStack(spacing: 12) {
+                        Text(errorMsg)
+                            .foregroundStyle(.secondary)
+                        Button("重试") {
+                            Task { await loadRecommend(reset: true) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(.top, 48)
                 } else {
                     LazyVGrid(columns: columns, spacing: 16) {
-                        ForEach(results) { item in
+                        ForEach(Array(results.enumerated()), id: \.element.id) { idx, item in
                             NavigationLink {
                                 DetailView(title: item)
                             } label: {
                                 PosterCard(title: item)
                             }
                             .buttonStyle(.plain)
+                            .onAppear {
+                                if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                   hasMore, !loadingMore, idx >= results.count - 6 {
+                                    Task { await loadRecommend(reset: false) }
+                                }
+                            }
                         }
                     }
                     .padding()
+
+                    if loadingMore {
+                        ProgressView()
+                            .padding(.vertical, 16)
+                    }
                 }
             }
         }
+        .background(CinemaPalette.bg.ignoresSafeArea())
         .navigationTitle("找片")
         .searchable(text: $query, prompt: "搜中文片名、英文原名")
         .onSubmit(of: .search) {
@@ -204,11 +267,18 @@ public struct DiscoverView: View {
         }
         .onChange(of: query) { newValue in
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Task { await loadRecommend() }
+                Task { await loadRecommend(reset: true) }
+            }
+        }
+        .refreshable {
+            if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                await loadRecommend(reset: true)
+            } else {
+                await performSearch()
             }
         }
         .task {
-            if results.isEmpty { await loadRecommend() }
+            if results.isEmpty { await loadRecommend(reset: true) }
         }
     }
 
@@ -220,21 +290,53 @@ public struct DiscoverView: View {
             }
             .pickerStyle(.segmented)
             .padding(.horizontal)
-            .onChange(of: mediaType) { _ in Task { await loadRecommend() } }
+            .onChange(of: mediaType) { _ in Task { await loadRecommend(reset: true) } }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(sortOptions, id: \.code) { opt in
+                        let active = sort == opt.code
+                        Button(opt.label) {
+                            sort = opt.code
+                            Task { await loadRecommend(reset: true) }
+                        }
+                        .font(.caption.weight(active ? .semibold : .regular))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(active ? CinemaPalette.accent : CinemaPalette.surface, in: Capsule())
+                        .foregroundStyle(active ? .black : .primary)
+                    }
+                    Divider().frame(height: 14)
+                    ForEach(regions, id: \.self) { reg in
+                        let active = selectedRegion == reg
+                        Button(reg.isEmpty ? "全地区" : reg) {
+                            selectedRegion = reg
+                            Task { await loadRecommend(reset: true) }
+                        }
+                        .font(.caption.weight(active ? .semibold : .regular))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(active ? CinemaPalette.accent.opacity(0.24) : CinemaPalette.surface, in: Capsule())
+                        .overlay(Capsule().stroke(active ? CinemaPalette.accent : Color.clear, lineWidth: 1))
+                        .foregroundStyle(active ? CinemaPalette.accent : .primary)
+                    }
+                }
+                .padding(.horizontal)
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(tags, id: \.self) { tag in
                         let active = selectedTag == tag
-                        Button(tag.isEmpty ? "全部" : tag) {
+                        Button(tag.isEmpty ? "全部类型" : tag) {
                             selectedTag = tag
-                            Task { await loadRecommend() }
+                            Task { await loadRecommend(reset: true) }
                         }
                         .font(.caption.weight(active ? .semibold : .regular))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(active ? Color.orange : Color.secondary.opacity(0.15), in: Capsule())
-                        .foregroundStyle(active ? .white : .primary)
+                        .background(active ? CinemaPalette.accent : CinemaPalette.surface, in: Capsule())
+                        .foregroundStyle(active ? .black : .primary)
                     }
                 }
                 .padding(.horizontal)
@@ -243,15 +345,34 @@ public struct DiscoverView: View {
         .padding(.vertical, 8)
     }
 
-    private func loadRecommend() async {
-        loading = true
-        errorMsg = nil
-        defer { loading = false }
+    private func loadRecommend(reset: Bool) async {
+        if reset {
+            loading = true
+            errorMsg = nil
+            hasMore = true
+        } else {
+            guard !loading && !loadingMore && hasMore else { return }
+            loadingMore = true
+        }
+        defer {
+            loading = false
+            loadingMore = false
+        }
         do {
-            let tagList = selectedTag.isEmpty ? [] : [selectedTag]
-            results = try await appState.douban.recommend(type: mediaType, tags: tagList, sort: sort, start: 0, count: 24)
+            let tagList = [selectedTag, selectedRegion].filter { !$0.isEmpty }
+            let start = reset ? 0 : results.count
+            let page = try await appState.douban.recommend(type: mediaType, tags: tagList, sort: sort, start: start, count: 24)
+            if reset {
+                results = page
+            } else {
+                let seen = Set(results.map(\.id))
+                let fresh = page.filter { !seen.contains($0.id) }
+                results.append(contentsOf: fresh)
+                if fresh.isEmpty { hasMore = false }
+            }
+            if page.count < 24 { hasMore = false }
         } catch {
-            errorMsg = error.localizedDescription
+            if reset { errorMsg = error.localizedDescription }
         }
     }
 
@@ -260,6 +381,7 @@ public struct DiscoverView: View {
         guard !q.isEmpty else { return }
         loading = true
         errorMsg = nil
+        hasMore = false
         defer { loading = false }
         do {
             results = try await appState.douban.search(query: q)
@@ -294,6 +416,7 @@ public struct WishView: View {
                         .buttonStyle(.borderedProminent)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 16) {
@@ -310,6 +433,7 @@ public struct WishView: View {
                 }
             }
         }
+        .background(CinemaPalette.bg.ignoresSafeArea())
         .navigationTitle("想看 (\(appState.wishTitles.count))")
         .toolbar {
             if appState.activeTv != nil {
@@ -343,7 +467,7 @@ public struct PosterCard: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.black.opacity(0.72), in: Capsule())
+                            .background(Color.black.opacity(0.76), in: Capsule())
                             .padding(6)
                     }
                 }
@@ -365,26 +489,50 @@ public struct DoubanPosterView: View {
     public let width: CGFloat
     public let height: CGFloat
 
+    #if os(iOS)
+    @State private var uiImage: UIImage?
+    #else
     @State private var imageData: Data?
+    #endif
 
     public init(urlString: String?, width: CGFloat, height: CGFloat) {
         self.urlString = urlString
         self.width = width
         self.height = height
+        #if os(iOS)
+        if let urlString, let cached = PosterImageCache.shared.image(for: urlString) {
+            _uiImage = State(initialValue: cached)
+        }
+        #else
+        if let urlString, let cached = PosterImageCache.shared.data(for: urlString) {
+            _imageData = State(initialValue: cached)
+        }
+        #endif
     }
 
     public var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 10)
-                .fill(Color.secondary.opacity(0.18))
-            if let data = imageData, let img = decodedImage(from: data) {
-                img
+                .fill(CinemaPalette.surface)
+            #if os(iOS)
+            if let uiImage {
+                Image(uiImage: uiImage)
                     .resizable()
                     .scaledToFill()
             } else {
                 Image(systemName: "film")
                     .foregroundStyle(.secondary)
             }
+            #else
+            if let data = imageData, let ns = NSImage(data: data) {
+                Image(nsImage: ns)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "film")
+                    .foregroundStyle(.secondary)
+            }
+            #endif
         }
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -395,21 +543,32 @@ public struct DoubanPosterView: View {
 
     private func loadImage() async {
         guard let urlString, let url = URL(string: urlString) else { return }
+        #if os(iOS)
+        if let cached = PosterImageCache.shared.image(for: urlString) {
+            uiImage = cached
+            return
+        }
+        #else
+        if let cached = PosterImageCache.shared.data(for: urlString) {
+            imageData = cached
+            return
+        }
+        #endif
         var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 12)
         if urlString.contains("doubanio.com") {
             req.setValue(DoubanClient.referer, forHTTPHeaderField: "Referer")
             req.setValue(DoubanClient.userAgent, forHTTPHeaderField: "User-Agent")
         }
         if let (data, _) = try? await URLSession.shared.data(for: req) {
+            #if os(iOS)
+            if let decoded = UIImage(data: data) {
+                PosterImageCache.shared.store(decoded, for: urlString)
+                uiImage = decoded
+            }
+            #else
+            PosterImageCache.shared.store(data, for: urlString)
             imageData = data
+            #endif
         }
-    }
-
-    private func decodedImage(from data: Data) -> Image? {
-        #if os(iOS)
-        return UIImage(data: data).map(Image.init(uiImage:))
-        #else
-        return NSImage(data: data).map(Image.init(nsImage:))
-        #endif
     }
 }

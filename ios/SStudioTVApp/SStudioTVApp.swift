@@ -11,6 +11,7 @@ public struct SStudioTVApp: App {
         WindowGroup {
             MainTabShell()
                 .environmentObject(appState)
+                .preferredColorScheme(.dark)
                 .task {
                     appState.startDiscovery()
                     await appState.loadHome()
@@ -67,7 +68,7 @@ private struct MainTabShell: View {
                 }
                 .tag(4)
             }
-            .tint(.orange)
+            .tint(CinemaPalette.accent)
 
             if let toast = appState.toastMessage {
                 Text(toast)
@@ -75,22 +76,25 @@ private struct MainTabShell: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(.ultraThinMaterial.opacity(0.95), in: Capsule())
-                    .background(Color.black.opacity(0.75), in: Capsule())
+                    .background(CinemaPalette.surfaceElevated.opacity(0.96), in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
                     .padding(.bottom, 64)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .animation(.easeInOut(duration: 0.2), value: toast)
             }
         }
+        .background(CinemaPalette.bg.ignoresSafeArea())
         #if os(iOS)
         .fullScreenCover(item: $appState.activePlayback) { item in
             PlayerView(item: item)
                 .environmentObject(appState)
+                .preferredColorScheme(.dark)
         }
         #else
         .sheet(item: $appState.activePlayback) { item in
             PlayerView(item: item)
                 .environmentObject(appState)
+                .preferredColorScheme(.dark)
                 .frame(minWidth: 720, minHeight: 460)
         }
         #endif

@@ -13,6 +13,8 @@ public struct LocalPlaybackItem: Identifiable, Sendable, Equatable {
     public var headers: [String: String]
     public var episodes: [Episode]
     public var startPositionSec: Int
+    public var site: SiteCfg?
+    public var flagName: String?
 
     public init(
         title: Title? = nil,
@@ -23,7 +25,9 @@ public struct LocalPlaybackItem: Identifiable, Sendable, Equatable {
         url: String,
         headers: [String: String] = [:],
         episodes: [Episode] = [],
-        startPositionSec: Int = 0
+        startPositionSec: Int = 0,
+        site: SiteCfg? = nil,
+        flagName: String? = nil
     ) {
         self.title = title
         self.titleId = titleId
@@ -34,6 +38,8 @@ public struct LocalPlaybackItem: Identifiable, Sendable, Equatable {
         self.headers = headers
         self.episodes = episodes
         self.startPositionSec = startPositionSec
+        self.site = site
+        self.flagName = flagName
     }
 }
 
@@ -360,6 +366,15 @@ public final class AppState: ObservableObject {
             hiddenFromContinue: false
         )
         persistStore()
+    }
+
+    public func hideFromContinue(_ titleId: String) {
+        guard var p = store.progress[titleId] else { return }
+        p.hiddenFromContinue = true
+        p.lastWatched = max(p.lastWatched + 1, Int64(Date().timeIntervalSince1970 * 1000))
+        store.progress[titleId] = p
+        persistStore()
+        showToast("已从继续观看移除")
     }
 
     // MARK: - Douban Catalog

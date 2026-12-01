@@ -3,6 +3,7 @@ import SwiftUI
 
 public struct TvRemoteView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var addressInput = ""
     @State private var codeInput = ""
@@ -17,6 +18,9 @@ public struct TvRemoteView: View {
 
     @State private var draggingSeek = false
     @State private var seekFraction: Double = 0
+    @State private var pendingSeekMs: Int64?
+    @State private var pendingSeekBaselineMs: Int64?
+    @State private var pendingSeekTask: Task<Void, Never>?
     @State private var showEpisodesSheet = false
     @State private var showLinesSheet = false
 
@@ -84,13 +88,22 @@ public struct TvRemoteView: View {
                 linesSheet(pb: pb)
             }
         }
-        .task {
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
             await appState.refreshTvStatus()
             await appState.refreshTvSources()
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
-                if appState.activeTv != nil && !draggingSeek {
+            while !Task.isCancelled && scenePhase == .active {
+                let waitSec = appState.tvOnline ? 2 : 5
+                try? await Task.sleep(for: .seconds(waitSec))
+                if appState.activeTv != nil && !draggingSeek && scenePhase == .active {
                     await appState.refreshTvStatus()
+                    if let target = pendingSeekMs, let pb = appState.tvStatus?.playback {
+                        let movedFromBaseline = pendingSeekBaselineMs.map { abs(pb.posMs - $0) > 1500 } ?? true
+                        if movedFromBaseline && abs(pb.posMs - target) <= 4000 {
+                            pendingSeekMs = nil
+                            pendingSeekBaselineMs = nil
+                        }
+                    }
                 }
             }
         }
@@ -140,31 +153,35 @@ public struct TvRemoteView: View {
                     }
 
                     if pb.durMs > 0 {
-                        let displayedPos = draggingSeek
+                        let effectivePos = draggingSeek
                             ? Int64(seekFraction * Double(pb.durMs))
-                            : pb.posMs
+                            : (pendingSeekMs ?? pb.posMs)
                         VStack(spacing: 4) {
                             Slider(
                                 value: Binding(
                                     get: {
-                                        draggingSeek ? seekFraction : min(max(Double(pb.posMs) / Double(pb.durMs), 0), 1)
+                                        draggingSeek ? seekFraction : min(max(Double(effectivePos) / Double(pb.durMs), 0), 1)
                                     },
                                     set: { seekFraction = $0 }
                                 ),
                                 in: 0...1,
                                 onEditingChanged: { editing in
                                     draggingSeek = editing
-                                    if !editing {
+                                    if editing {
+                                        pendingSeekTask?.cancel()
+                                        pendingSeekMs = nil
+                                    } else {
                                         let targetMs = Int64(seekFraction * Double(pb.durMs))
+                                        holdOptimisticSeek(targetMs: targetMs, baselineMs: pb.posMs)
                                         Task {
                                             await appState.sendControl(ControlRequest(cmd: "seek_to", posMs: targetMs), silent: true)
                                         }
                                     }
                                 }
                             )
-                            .tint(.orange)
+                            .tint(CinemaPalette.accent)
                             HStack {
-                                Text(formatMs(displayedPos)).font(.caption2.monospacedDigit())
+                                Text(formatMs(effectivePos)).font(.caption2.monospacedDigit())
                                 Spacer()
                                 Text(formatMs(pb.durMs)).font(.caption2.monospacedDigit())
                             }
@@ -176,15 +193,25 @@ public struct TvRemoteView: View {
                         Button { Task { await appState.sendControl(ControlRequest(cmd: "prev_ep")) } } label: {
                             Image(systemName: "backward.end.fill")
                         }
-                        Button { Task { await appState.sendControl(ControlRequest(cmd: "seek_by", deltaSec: -15), silent: true) } } label: {
+                        Button {
+                            let base = pendingSeekMs ?? pb.posMs
+                            let target = max(Int64(0), base - 15_000)
+                            if pb.durMs > 0 { holdOptimisticSeek(targetMs: target, baselineMs: pb.posMs) }
+                            Task { await appState.sendControl(ControlRequest(cmd: "seek_by", deltaSec: -15), silent: true) }
+                        } label: {
                             Image(systemName: "gobackward.15")
                         }
                         Button { Task { await appState.sendControl(ControlRequest(cmd: "toggle_play"), silent: true) } } label: {
                             Image(systemName: pb.playing ? "pause.circle.fill" : "play.circle.fill")
                                 .font(.largeTitle)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(CinemaPalette.accent)
                         }
-                        Button { Task { await appState.sendControl(ControlRequest(cmd: "seek_by", deltaSec: 15), silent: true) } } label: {
+                        Button {
+                            let base = pendingSeekMs ?? pb.posMs
+                            let target = pb.durMs > 0 ? min(pb.durMs, base + 15_000) : base + 15_000
+                            if pb.durMs > 0 { holdOptimisticSeek(targetMs: target, baselineMs: pb.posMs) }
+                            Task { await appState.sendControl(ControlRequest(cmd: "seek_by", deltaSec: 15), silent: true) }
+                        } label: {
                             Image(systemName: "goforward.15")
                         }
                         Button { Task { await appState.sendControl(ControlRequest(cmd: "next_ep")) } } label: {
@@ -463,8 +490,8 @@ public struct TvRemoteView: View {
                     HStack {
                         Text(ep.name).foregroundStyle(.primary)
                         Spacer()
-                        if ep.index == pb.ep {
-                            Image(systemName: "checkmark").foregroundStyle(.orange)
+                        if isActiveEpisode(ep, in: pb) {
+                            Image(systemName: "checkmark").foregroundStyle(CinemaPalette.accent)
                         }
                     }
                 }
@@ -545,6 +572,31 @@ public struct TvRemoteView: View {
         )
         newTvSourceUrl = ""
         newTvSourceName = ""
+    }
+
+    private func holdOptimisticSeek(targetMs: Int64, baselineMs: Int64) {
+        pendingSeekTask?.cancel()
+        pendingSeekMs = targetMs
+        pendingSeekBaselineMs = baselineMs
+        pendingSeekTask = Task {
+            try? await Task.sleep(for: .milliseconds(1600))
+            if !Task.isCancelled {
+                pendingSeekMs = nil
+                pendingSeekBaselineMs = nil
+            }
+        }
+    }
+
+    private func isActiveEpisode(_ ep: EpSummary, in pb: PlaybackState) -> Bool {
+        if let epName = pb.epName, !epName.isEmpty {
+            if pb.episodes.contains(where: { $0.index == pb.ep && $0.name == epName }) {
+                return ep.index == pb.ep && ep.name == epName
+            }
+            if pb.episodes.contains(where: { $0.name == epName }) {
+                return ep.name == epName
+            }
+        }
+        return ep.index == pb.ep
     }
 
     private func formatMs(_ ms: Int64) -> String {

@@ -34,7 +34,7 @@ public struct SourcesView: View {
                 let cmsCount = cfg.sites.filter { $0.kind.supportedOnIOS }.count
                 let jarCount = cfg.sites.filter { $0.kind == .jar }.count
                 Section("当前配置概览") {
-                    LabeledContent("可在本机直播的 CMS 站点", value: "\(cmsCount)")
+                    LabeledContent("可在本机直链播放的 CMS 站点", value: "\(cmsCount)")
                     LabeledContent("电视端专用 JAR 插件站", value: "\(jarCount)")
                     LabeledContent("直播源数量", value: "\(cfg.lives.count)")
                 }
@@ -176,6 +176,7 @@ public struct LiveView: View {
                 }
             }
         }
+        .background(CinemaPalette.bg.ignoresSafeArea())
         .navigationTitle("直播")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
