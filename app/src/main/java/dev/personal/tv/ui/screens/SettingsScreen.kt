@@ -130,7 +130,7 @@ fun SettingsScreen() {
                 when {
                     !Prefs.tvLinkEnabled -> "已关闭 · 开启后手机可投屏、同步想看与进度、遥控播放"
                     dev.personal.tv.link.TvLinkServer.running ->
-                        "运行中 · ${dev.personal.tv.link.TvLinkServer.address ?: "等待局域网"} · 配对码 ${dev.personal.tv.link.TvLinkServer.formattedPairCode()}"
+                        "配对码 ${dev.personal.tv.link.TvLinkServer.formattedPairCode()} · ${dev.personal.tv.link.TvLinkServer.address ?: "等待局域网"}"
                     dev.personal.tv.link.TvLinkServer.startError != null ->
                         "启动失败 · ${dev.personal.tv.link.TvLinkServer.startError}"
                     else -> "正在启动局域网服务…"
@@ -172,8 +172,8 @@ fun SettingsScreen() {
             ScaleRow("海报大小", "首页、找片、搜索、站点的海报", Prefs.posterScale, Prefs.POSTER_RANGE, Prefs.posterDefault, Modifier.remembered(mem, "poster")) { Prefs.posterScale = it }
             Section("片库")
             Row(
-                "搜索索引 · ${SearchIndex.size} 部",
-                SearchIndex.progress?.let { "正在建索引 $it 组，建完前也能搜" } ?: "豆瓣片名，首字母搜索在这里找；每 7 天自动更新",
+                if (SearchIndex.size > 0) "搜索索引 · ${SearchIndex.size} 部" else "搜索索引 · 按需加载",
+                SearchIndex.progress?.let { "正在建索引 $it 组，建完前也能搜" } ?: "打开搜索时自动载入本地片名索引，省内存不拖慢开机",
                 Modifier.remembered(mem, "index"), onClick = {},
             ) { }
             Section("版本")
@@ -211,8 +211,8 @@ fun SettingsScreen() {
                         itemsIndexed(ordered, key = { i, s -> "$i:${s.key}" }) { _, s -> SiteRow(s, Modifier.remembered(mem, "site:${s.key}")) }
                     }
                     Row(Modifier.padding(top = 8.dp, start = 12.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Hint("OK", "切换", 9.5.sp)
-                        Hint("≡", "优先的往前挪", 9.5.sp)
+                        Hint("OK", "切换优先级", 9.5.sp)
+                        Hint("菜单", "把优先站往前挪", 9.5.sp)
                         T("优先 ${Prefs.preferred.size} · 不用 ${Prefs.blocked.size}", 9.5.sp, Palette.T3)
                     }
                 }
@@ -371,12 +371,13 @@ private fun SiteRow(s: SiteCfg, modifier: Modifier) {
     val pref = Prefs.pref(s.key)
     val rank = Prefs.rank(s.key)
     Row(
-        s.name,
+        dev.personal.tv.source.SourceSearch.siteLabel(s.name),
         when {
             !s.kind.supported -> "${s.kind.label} · 暂不支持"
-            !s.searchable -> "${s.kind.label} · 站点不支持搜索，合并线路时用不上"
-            s.notVideo != null && Prefs.rank(s.key) == null -> "${s.notVideo} · 看着不是影视站，找线路时不搜它；设成「优先」就会搜"
-            else -> s.kind.label + if (s.kind == SiteKind.JAR) " · " + s.api.removePrefix("csp_") else ""
+            !s.searchable -> "仅支持浏览，播放选源时不搜索"
+            s.notVideo != null && Prefs.rank(s.key) == null -> "${s.notVideo} · 默认不参与搜片，设成优先后启用"
+            s.kind == SiteKind.JAR -> "插件源"
+            else -> s.kind.label
         },
         modifier,
         dim = !usable,

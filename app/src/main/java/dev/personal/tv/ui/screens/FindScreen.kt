@@ -122,12 +122,10 @@ fun FindScreen(mem: FocusMemory, embedded: Boolean = false) {
     var lastKey by rememberSaveable { mutableStateOf(filterKey) }
     LaunchedEffect(filterKey) { if (filterKey != lastKey) { lastKey = filterKey; grid.scrollToItem(0) } }
 
-    Box(Modifier.fillMaxSize().then(if (embedded) Modifier else Modifier.drawBehind {
-        drawRect(Brush.radialGradient(listOf(Color(0x3036545E), Color.Transparent), center = androidx.compose.ui.geometry.Offset(size.width * 0.8f, 0f), radius = size.width * 0.6f))
-    })) {
+    Box(Modifier.fillMaxSize()) {
         Column(
-            if (embedded) Modifier.padding(start = 4.dp) else Modifier.padding(start = Dimens.SafeH, end = Dimens.SafeH, top = 66.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp),
+            if (embedded) Modifier.padding(start = 4.dp) else Modifier.padding(start = Dimens.SafeH, end = Dimens.SafeH, top = 68.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
@@ -137,17 +135,17 @@ fun FindScreen(mem: FocusMemory, embedded: Boolean = false) {
                     KINDS.forEachIndexed { i, k ->
                         Chip(
                             k.label, kind == i, { kind = i }, Modifier.remembered(mem, "kind:$i"),
-                            size = 11.5.sp, height = 23.dp,
+                            size = 11.5.sp, height = 28.dp,
                         )
                     }
                 }
                 VLine()
                 LISTS.forEachIndexed { i, l ->
-                    Chip(l.first, list == i, { list = i }, Modifier.remembered(mem, "list:$i"), idleBg = Color.White.copy(alpha = 0.1f), selectedBg = Color.White.copy(alpha = 0.85f))
+                    Chip(l.first, list == i, { list = i }, Modifier.remembered(mem, "list:$i"), height = 28.dp, idleBg = Color.White.copy(alpha = 0.1f), selectedBg = Color.White.copy(alpha = 0.85f))
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                T("筛选", 9.5.sp, Palette.T3, modifier = Modifier.padding(end = 3.dp))
+                T("筛选", 10.sp, Palette.T3, modifier = Modifier.padding(end = 3.dp))
                 Dropdown(GENRES, genre, { genre = it }, mem, "genre")
                 Dropdown(REGIONS, region, { region = it }, mem, "region")
                 Dropdown(YEARS, year, { year = it }, mem, "year")
@@ -156,7 +154,7 @@ fun FindScreen(mem: FocusMemory, embedded: Boolean = false) {
                 T(
                     when {
                         page.error != null && titles.isEmpty() -> page.error!!
-                        page.loading && titles.isEmpty() -> "正在从豆瓣拉…"
+                        page.loading && titles.isEmpty() -> "正在获取片单…"
                         else -> "豆瓣选片 · ${titles.size}${if (page.end) "" else "+"} 部"
                     },
                     10.sp, Palette.T3,
@@ -164,7 +162,7 @@ fun FindScreen(mem: FocusMemory, embedded: Boolean = false) {
             }
         }
         PosterGridWithInfo(
-            titles, mem, grid, top = if (embedded) 72.dp else 142.dp, embedded = embedded,
+            titles, mem, grid, top = if (embedded) 80.dp else 150.dp, embedded = embedded,
             emptyText = if (page.loading) "" else page.error ?: "没有符合条件的片子，放宽一下筛选试试",
             onMore = ::more,
         )
@@ -293,7 +291,7 @@ fun WishScreen(mem: FocusMemory) {
             verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             T("想看", 18.sp, weight = FontWeight.Bold)
-            T("${titles.size} 部 · 只存在这台电视上，不关联豆瓣账号 · 按 ☰ 移出", 10.sp, Palette.T3)
+            T("${titles.size} 部 · 只存在这台电视上 · 按菜单键移出", 10.sp, Palette.T3)
         }
         PosterGridWithInfo(titles, mem, grid, top = 112.dp, emptyText = "还没有想看的。在任何海报上按菜单键，选「加入想看」")
     }
@@ -330,8 +328,15 @@ private fun PosterGridWithInfo(titles: List<Title>, mem: FocusMemory, grid: Lazy
                     verticalArrangement = Arrangement.spacedBy(20.dp),
                 ) {
                     items(titles, key = { it.id }) { t ->
+                        val shortRegion = when (t.region) {
+                            "中国大陆" -> "大陆"
+                            "中国香港" -> "香港"
+                            "中国台湾" -> "台湾"
+                            else -> t.region
+                        }
                         PosterCell(
                             t,
+                            sub = listOfNotNull(t.year.takeIf { it > 0 }?.toString(), shortRegion.takeIf { it.isNotEmpty() }).joinToString(" · "),
                             focusModifier = Modifier.remembered(mem, "p:${t.id}", isDefault = t == titles.first()),
                             onClick = { nav.openDetail(t.id) },
                             onMenu = { nav.posterMenu(t) },
@@ -381,7 +386,7 @@ private fun InfoPanel(t: Title, modifier: Modifier) {
         Spacer(Modifier.weight(1f))
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Hint("OK", "打开详情", 9.5.sp)
-            Hint("☰", "找类似 · ${if (t.id in Store.wish) "移出想看" else "加想看"} · 不感兴趣", 9.5.sp)
+            Hint("菜单", "找类似 · ${if (t.id in Store.wish) "移出想看" else "加想看"}", 9.5.sp)
         }
     }
 }

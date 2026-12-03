@@ -44,7 +44,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -73,6 +73,7 @@ import dev.personal.tv.ui.Route
 import dev.personal.tv.ui.components.Chip
 import dev.personal.tv.ui.components.Focusable
 import dev.personal.tv.ui.components.Hint
+import dev.personal.tv.ui.components.PillButton
 import dev.personal.tv.ui.components.T
 import dev.personal.tv.ui.components.Toggle
 import dev.personal.tv.ui.components.Backdrop
@@ -137,7 +138,7 @@ fun PlayerScreen(r: Route.Player) {
     var preview by remember { mutableStateOf<Long?>(null) }
     var holding by remember { mutableStateOf(false) }
     fun cancelSeek() { gesture.cancel(); preview = null; holding = false }
-    val idle = !controls && !sheet && !strip
+    val idle = !controls && !sheet && !strip && ps.fail == null
     // 续播时 posMs 一开始就是上次的位置、playing 是 playWhenReady，都不能说明有画面；线路真起播了才算
     val hasPicture = ps.phase == PlaySession.Phase.PLAY
     val pos = (ps.posMs / 1000).toInt()
@@ -269,16 +270,24 @@ fun PlayerScreen(r: Route.Player) {
             onRelease = { it.player = null },
             modifier = Modifier.fillMaxSize(),
         )
-        // 还没出画面时：模糊海报 + 提示
-        if (ps.status != null && ps.posMs == 0L || ps.fail != null) {
-            Backdrop(t, Modifier.fillMaxSize().graphicsLayer { alpha = 0.35f }, silhouette = false, alignment = Alignment.Center)
+        // 还没出画面时（含续播缓冲）显示柔焦海报背景，避免死黑屏让人以为卡死了
+        if (!hasPicture || ps.fail != null) {
+            Backdrop(t, Modifier.fillMaxSize().graphicsLayer { alpha = 0.35f }, silhouette = false, alignment = Alignment.Center, soft = true)
         }
         ps.status?.let { st ->
-            if (ps.fail == null) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
-                T(st, 13.sp, Palette.T1, FontWeight.SemiBold)
-                ps.detail()?.let { T(it, 10.5.sp, Palette.T2, modifier = Modifier.padding(top = 6.dp)) }
+            if (ps.fail == null) Column(
+                Modifier.align(Alignment.Center)
+                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 28.dp, vertical = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                T(st, 15.sp, Palette.T1, FontWeight.SemiBold)
+                ps.detail()?.let { T(it, 11.sp, Palette.T2, modifier = Modifier.padding(top = 6.dp)) }
                 if (ps.set.lines.isNotEmpty() || !ps.discovered) {
-                    T(if (hasPicture) "按菜单键或在控制栏里手动选线路" else "按右键或菜单键可以手动选线路", 9.5.sp, Palette.T3, modifier = Modifier.padding(top = 4.dp))
+                    Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Hint(if (hasPicture) "菜单" else "→", "换其他播放源", 10.sp)
+                        Hint("返回", "退出", 10.sp)
+                    }
                 }
             }
         }
@@ -287,13 +296,32 @@ fun PlayerScreen(r: Route.Player) {
             T(it, 10.sp, Palette.T1, modifier = Modifier.align(Alignment.TopEnd).padding(top = Dimens.SafeV, end = Dimens.SafeH)
                 .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(6.dp)).padding(horizontal = 10.dp, vertical = 5.dp))
         }
-        ps.fail?.let {
+        ps.fail?.let { failMsg ->
+            val retryReq = remember { FocusRequester() }
+            LaunchedEffect(failMsg, sheet) {
+                if (!sheet) { withFrameNanos { }; runCatching { retryReq.requestFocus() } }
+            }
             Column(
-                Modifier.align(Alignment.Center).width(460.dp).background(Palette.Panel, RoundedCornerShape(12.dp)).padding(20.dp),
+                Modifier.align(Alignment.Center).width(480.dp).background(Palette.Panel, RoundedCornerShape(14.dp)).padding(24.dp),
             ) {
-                T("播放不了", 15.sp, Palette.Bad, FontWeight.Bold)
-                T(it, 11.sp, Palette.T2, lines = 3, lineHeight = 17.sp, modifier = Modifier.padding(top = 6.dp))
-                T("OK：重试  ·  右键/菜单：换线路  ·  " + (if (ps.loginRequired) "下：去登录网盘  ·  " else "") + "返回：退出", 9.5.sp, Palette.T3, modifier = Modifier.padding(top = 10.dp))
+                T("当前播放源暂时无法播放", 16.sp, Palette.T1, FontWeight.SemiBold)
+                T(failMsg, 11.sp, Palette.T2, lines = 3, lineHeight = 17.sp, modifier = Modifier.padding(top = 6.dp))
+                Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PillButton({ ps.retry() }, Modifier.focusRequester(retryReq), height = 34.dp, primary = true) { fg ->
+                        T("重试播放", 12.sp, fg, FontWeight.SemiBold)
+                    }
+                    PillButton({ ps.discover(); sheet = true }, height = 34.dp) { fg ->
+                        T("换个播放源", 12.sp, fg, FontWeight.SemiBold)
+                    }
+                    if (ps.loginRequired) {
+                        PillButton({ nav.openPansFromPlayer(ps.ep, ps.epName, ps.loginTarget(), ps.here()) }, height = 34.dp) { fg ->
+                            T("去登录网盘", 12.sp, fg, FontWeight.SemiBold)
+                        }
+                    }
+                    PillButton({ nav.back() }, height = 34.dp) { fg ->
+                        T("返回", 12.sp, fg, FontWeight.SemiBold)
+                    }
+                }
             }
         }
         if (ps.askContinue && ps.fail == null) {
@@ -354,12 +382,13 @@ fun PlayerScreen(r: Route.Player) {
 
         AnimatedVisibility(!idle && !sheet, enter = fadeIn(tween(200)), exit = fadeOut(tween(300))) {
             Box(Modifier.fillMaxSize()) {
-                Box(Modifier.fillMaxSize().drawBehind {
-                    drawRect(Brush.verticalGradient(0f to Color.Black.copy(alpha = 0.55f), 0.22f to Color.Transparent, 0.55f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.8f)))
+                Box(Modifier.fillMaxSize().drawWithCache {
+                    val scrim = Brush.verticalGradient(0f to Color.Black.copy(alpha = 0.55f), 0.22f to Color.Transparent, 0.55f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.8f))
+                    onDrawBehind { drawRect(scrim) }
                 })
                 Column(Modifier.padding(start = Dimens.SafeH, top = Dimens.SafeV)) {
                     T(t.name, 17.sp, weight = FontWeight.Bold)
-                    val where = ps.line?.let { "${it.siteName} · ${it.flag}" } ?: "还没有线路"
+                    val where = ps.line?.let { "${dev.personal.tv.source.SourceSearch.siteLabel(it.siteName)} · ${it.flag}" } ?: "暂未选定播放源"
                     T((if (t.isEpisodic) ps.epText() + " · " else "") + where, 11.sp, Palette.T2, modifier = Modifier.padding(top = 2.dp))
                 }
                 Column(
@@ -383,6 +412,12 @@ fun PlayerScreen(r: Route.Player) {
                         onLines = { controls = false; ps.discover(); sheet = true },
                         onNext = { ps.playNext() },
                     )
+                    Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Hint("OK", if (ps.playing) "暂停" else "继续", 9.5.sp)
+                        Hint("← →", "快退 / 快进", 9.5.sp)
+                        Hint("菜单", "换播放源", 9.5.sp)
+                        Hint("返回", "退出", 9.5.sp)
+                    }
                 }
             }
         }
@@ -397,7 +432,7 @@ fun PlayerScreen(r: Route.Player) {
             LineSheet(ps, at, sheetFocus, onFocusRow = { sheetFocus = it }, onClose = { sheet = false }) { l ->
                 sheet = false; sheetFocus = null
                 ps.switchLine(l)
-                nav.toast("切换到 ${l.siteName} · ${l.flag}" + if (at > 0) "，从 ${fmtTime(at)} 继续" else "")
+                nav.toast("已切换到 ${dev.personal.tv.source.SourceSearch.siteLabel(l.siteName)} · ${l.flag}" + if (at > 0) "，从 ${fmtTime(at)} 继续" else "")
             }
         }
     }
@@ -509,7 +544,7 @@ private fun LineSheet(ps: PlaySession, pos: Int, prior: String?, onFocusRow: (St
     ) {
         T("播放设置", 19.sp, weight = FontWeight.Bold)
         T(
-            cur?.let { "当前：${it.siteName} · ${it.flag} · 片源「${Sources.name}」" } ?: "片源「${Sources.name}」",
+            cur?.let { "当前：${dev.personal.tv.source.SourceSearch.siteLabel(it.siteName)} · ${it.flag} · 片源「${Sources.name}」" } ?: "片源「${Sources.name}」",
             10.5.sp, Palette.T3, modifier = Modifier.padding(top = 3.dp),
         )
         Row(Modifier.padding(top = 13.dp, bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -532,7 +567,7 @@ private fun LineSheet(ps: PlaySession, pos: Int, prior: String?, onFocusRow: (St
                             .onFocusChanged { if (it.hasFocus) onFocusRow(l.key) }
                         val kind = if (l.direct) "直链" else "需解析"
                         SheetRow(
-                            "${l.siteName} · ${l.flag}", bad ?: "${l.episodes.size} ${if (Eps.numeric(l.episodes, ps.t.name, ps.t.isVariety)) "集" else "个"} · $kind" + if (l.remarks.isNotBlank()) " · ${l.remarks.take(14)}" else "",
+                            "${dev.personal.tv.source.SourceSearch.siteLabel(l.siteName)} · ${l.flag}", bad ?: "${l.episodes.size} ${if (Eps.numeric(l.episodes, ps.t.name, ps.t.isVariety)) "集" else "个"} · $kind" + if (l.remarks.isNotBlank()) " · ${l.remarks.take(14)}" else "",
                             m, dim = bad != null && !isCur,
                             tag = when { isCur -> "当前"; dev.personal.tv.data.Prefs.rank(l.siteKey) != null -> "优先"; else -> null },
                             onClick = { onPick(l) },

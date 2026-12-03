@@ -50,6 +50,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.foundation.focusGroup
@@ -221,9 +222,13 @@ fun DetailScreen(r: Route.Detail) {
                         .onFocusChanged { sec1Focus = it.hasFocus },
                 ) {
                     Box(
-                        Modifier.fillMaxSize().drawBehind {
-                            drawRect(Brush.horizontalGradient(0f to Bg, 0.4f to Bg.copy(alpha = 0.85f), 0.75f to Bg.copy(alpha = 0.3f), 1f to Bg.copy(alpha = 0.1f)))
-                            drawRect(Brush.verticalGradient(0.58f to Color.Transparent, 0.82f to Bg, 1f to Bg))
+                        Modifier.fillMaxSize().drawWithCache {
+                            val horiz = Brush.horizontalGradient(0f to Bg, 0.4f to Bg.copy(alpha = 0.85f), 0.75f to Bg.copy(alpha = 0.3f), 1f to Bg.copy(alpha = 0.1f))
+                            val vert = Brush.verticalGradient(0.58f to Color.Transparent, 0.82f to Bg, 1f to Bg)
+                            onDrawBehind {
+                                drawRect(horiz)
+                                drawRect(vert)
+                            }
                         },
                     )
                     PosterArt(
@@ -375,8 +380,8 @@ private fun Buttons(
     FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(9.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val (label, small) = when {
             dev.personal.tv.source.Sources.empty -> "先添加片源" to null
-            n == 0 && searching -> "正在找线路" to set?.let { if (it.total > 0) "${it.searched}/${it.total}" else null }
-            n == 0 -> "暂无线路" to null
+            n == 0 && searching -> "正在找播放源" to set?.let { if (it.total > 0) "${it.searched}/${it.total}" else null }
+            n == 0 -> "暂未找到片源" to null
             p == null -> (if (t.isEpisodic) "播放 $epLabel" else "播放") to null
             tg == null -> (if (t.isEpisodic) "重看 $epLabel" else "重看") to null
             !tg.resume -> "播放 $epLabel" to "新"

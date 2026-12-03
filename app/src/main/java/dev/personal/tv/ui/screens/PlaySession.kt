@@ -580,17 +580,20 @@ class PlaySession(
         playNext()
     }
 
+    private fun cleanSite(name: String): String = dev.personal.tv.source.SourceSearch.siteLabel(name)
+
     private fun failover(why: String) {
         val l = line ?: return
+        val sn = cleanSite(l.siteName)
         set.failed[l.key] = why
         tried += l.key
         pinned = false
         if (!Prefs.autoLine) {
             player.stop()
-            fail = "${l.siteName} · ${l.flag} $why。按右键换一条线路"
+            fail = "$sn · ${l.flag} $why"
             return
         }
-        notice = "${l.siteName} $why，换下一条线路"
+        notice = "$sn $why，自动换下一条"
         start(ep, here(), null)
     }
 
@@ -731,7 +734,7 @@ class PlaySession(
     private suspend fun fastLine(c: TvConfig, r: ResumeRef): PlayLine? {
         if (!ColdResume.usable(r, c.url, c.sites.map { it.key }, Prefs.blocked, epName, ep, t.name)) return null
         val s = c.sites.firstOrNull { it.key == r.siteKey } ?: return null
-        status = "正在打开上次的线路 · ${r.siteName}"
+        status = "正在打开上次播放源 · ${cleanSite(r.siteName)}"
         return try {
             val vod = Lines.yieldTo {
                 supervisorScope {
@@ -752,7 +755,7 @@ class PlaySession(
         line = l
         if (l.siteKey == LOCAL) return tryLocal(l, e, startMs)
         c ?: return false
-        status = "正在解析 · ${l.siteName} · ${l.flag}"
+        status = "正在准备播放 · ${cleanSite(l.siteName)} · ${l.flag}"
         enter(Phase.RESOLVE)
         player.stop()
         val t0 = System.currentTimeMillis()
@@ -1027,7 +1030,7 @@ class PlaySession(
     }
 
     private suspend fun resolve(c: TvConfig, l: PlayLine, e: Episode): PlayInfo? =
-        resolveInfo(ctx, c, l.siteKey, l.flag, e.url) { status = "网页解析 · ${l.siteName} · ${l.flag}" }
+        resolveInfo(ctx, c, l.siteKey, l.flag, e.url) { status = "正在解析播放地址 · ${cleanSite(l.siteName)} · ${l.flag}" }
 
     /**
      * 加载时状态下面那行小字：第几条线路、等了几秒、下载速度、已缓冲多少、几秒后自动换线。

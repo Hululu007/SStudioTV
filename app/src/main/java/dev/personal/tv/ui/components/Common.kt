@@ -98,8 +98,15 @@ fun T(
  */
 @Composable
 fun DisplayTitle(text: String, size: TextUnit, modifier: Modifier = Modifier, spacing: Float = 0.06f) {
-    var scale by remember(text, size) { mutableStateOf(1f) }
-    var lines by remember(text, size) { mutableStateOf(1) }
+    // 先按片名字数估算初始缩放，减少长片名在 onTextLayout 里连做 4–5 帧重排
+    val initialScale = when {
+        text.length >= 14 -> 0.62f
+        text.length >= 10 -> 0.76f
+        text.length >= 7 -> 0.88f
+        else -> 1f
+    }
+    var scale by remember(text, size) { mutableStateOf(initialScale) }
+    var lines by remember(text, size) { mutableStateOf(if (text.length >= 16) 2 else 1) }
     var ready by remember(text, size) { mutableStateOf(false) }
     val fs = size * scale
     Text(
@@ -163,19 +170,20 @@ fun Score(t: Title, size: TextUnit, star: Boolean = false) {
 @Composable
 fun KeyCap(key: String) {
     Box(
-        Modifier.defaultMinSize(minWidth = 17.dp, minHeight = 15.dp)
-            .border(0.75.dp, Color.White.copy(alpha = 0.3f), RoundedCornerShape(3.5.dp))
-            .padding(horizontal = 4.dp),
+        Modifier.defaultMinSize(minWidth = 20.dp, minHeight = 16.dp)
+            .background(Color.White.copy(alpha = 0.08f), RoundedCornerShape(4.dp))
+            .border(0.75.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(4.dp))
+            .padding(horizontal = 5.dp, vertical = 1.dp),
         contentAlignment = Alignment.Center,
-    ) { T(key, 7.5.sp, Palette.T2, FontWeight.SemiBold) }
+    ) { T(key, 8.sp, Palette.T1.copy(alpha = 0.9f), FontWeight.SemiBold) }
 }
 
 @Composable
-fun Hint(key: String, text: String, size: TextUnit = 10.sp) {
+fun Hint(key: String, text: String, size: TextUnit = 10.5.sp) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         KeyCap(key)
-        Spacer(Modifier.width(4.dp))
-        T(text, size, Palette.T3)
+        Spacer(Modifier.width(5.dp))
+        T(text, size, Palette.T2)
     }
 }
 
@@ -304,23 +312,23 @@ fun Chip(
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    size: TextUnit = 10.sp,
-    height: Dp = 20.dp,
+    size: TextUnit = 10.5.sp,
+    height: Dp = 26.dp,
     onFocus: (() -> Unit)? = null,
     selectedBg: Color = Color.White.copy(alpha = 0.16f),
     idleBg: Color = Color.Transparent,
     dropdown: Boolean = false,
     selectedFg: Color = if (selectedBg.alpha > 0.5f) Palette.Bg else Palette.T1,
 ) {
-    Focusable(onClick, modifier, corner = height / 2, scale = 1.05f, ring = false, onFocus = onFocus) { f ->
+    Focusable(onClick, modifier, corner = height / 2, scale = 1.04f, ring = false, onFocus = onFocus) { f ->
         val bg = when { f -> Color.White; selected -> selectedBg; else -> idleBg }
         val fg = when { f -> Palette.Bg; selected -> selectedFg; else -> Palette.T2 }
         Row(
-            Modifier.heightIn(min = height).background(bg).padding(horizontal = height * 0.45f, vertical = 2.dp),
+            Modifier.heightIn(min = height).background(bg).padding(horizontal = 9.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             T(text, size, fg, if (selected || f) FontWeight.SemiBold else FontWeight.Normal)
-            if (dropdown) T(" ▾", size * 0.8f, fg.copy(alpha = 0.6f))
+            if (dropdown) T(" ▾", size * 0.85f, fg.copy(alpha = 0.65f))
         }
     }
 }

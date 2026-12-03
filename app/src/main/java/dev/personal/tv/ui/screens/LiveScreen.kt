@@ -97,7 +97,7 @@ fun LiveScreen(mem: FocusMemory) {
 
     Column(Modifier.fillMaxSize().padding(start = Dimens.SafeH, end = Dimens.SafeH, top = 70.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            T("直播", 18.sp, weight = FontWeight.Bold, modifier = Modifier.padding(end = 8.dp))
+            T("直播", 18.sp, weight = FontWeight.SemiBold, modifier = Modifier.padding(end = 8.dp))
             if (Live.sources.size > 1) Live.sources.forEachIndexed { i, s ->
                 Chip(
                     s.name, i == Live.sourceIdx, { scope.launch { Live.selectSource(i) } }, Modifier.remembered(mem, "lsrc:$i"),
@@ -108,7 +108,7 @@ fun LiveScreen(mem: FocusMemory) {
             T(
                 when {
                     Live.loading -> "正在加载频道…"
-                    groups.isNotEmpty() -> "${groups.size} 个分组 · ${groups.sumOf { it.channels.size }} 个频道 · 片源「${Sources.name}」"
+                    groups.isNotEmpty() -> "${groups.sumOf { it.channels.size }} 个频道 · 播放中按上下键换台"
                     else -> ""
                 },
                 10.sp, Palette.T3,
@@ -163,8 +163,13 @@ fun LiveScreen(mem: FocusMemory) {
                             ) {
                                 T(c.name, 13.sp, Palette.T1, FontWeight.SemiBold)
                                 T(
-                                    listOfNotNull("上次看的".takeIf { c.name == Live.lastChannel }, "${c.urls.size} 个信号".takeIf { c.urls.size > 1 }).joinToString(" · "),
-                                    9.sp, Palette.T3,
+                                    when {
+                                        c.name == Live.lastChannel && c.urls.size > 1 -> "上次看 · ${c.urls.size} 信号"
+                                        c.name == Live.lastChannel -> "上次观看"
+                                        c.urls.size > 1 -> "${c.urls.size} 个信号"
+                                        else -> ""
+                                    },
+                                    9.5.sp, if (c.name == Live.lastChannel) Palette.T2 else Palette.T3,
                                 )
                             }
                         }

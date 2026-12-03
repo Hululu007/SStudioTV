@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,7 +42,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -87,46 +88,46 @@ private val Bg = Palette.Bg
 @Composable
 fun HomeScreen(mem: FocusMemory) {
     val nav = LocalNav.current
-    val cw = Store.continueWatching()
-    val hot = Catalog.hot().filter { it.id !in Store.progress }.take(14)
+    val cw by remember { derivedStateOf { Store.continueWatching() } }
+    val hot by remember { derivedStateOf { Catalog.hot().filter { it.id !in Store.progress }.take(14) } }
     /** 热门海报宽度，跟设置里的「海报大小」 */
     val hotW = 75.dp * dev.personal.tv.data.Prefs.posterScale
 
     var focusedId by rememberSaveable { mutableStateOf<String?>(null) }
     val focused = (focusedId ?: cw.firstOrNull()?.first?.id ?: hot.firstOrNull()?.id)?.let { Catalog.get(it) }
-    // 背景跟随焦点：停留 300ms 才换，避免快速划过时一直闪
+    // 背景跟随焦点：停留片刻才换，避免快速划过时一直闪
     var backdrop by remember { mutableStateOf(focused) }
-    LaunchedEffect(focused?.id) { delay(300); backdrop = focused }
+    LaunchedEffect(focused?.id) { delay(if (dev.personal.tv.data.DeviceTier.lowEnd) 360 else 280); backdrop = focused }
 
     // 焦点到「最近热门」时：大标题不动，继续观看这一行往上收起，热门顶到它的位置
     var hotFocused by remember { mutableStateOf(false) }
     var cwH by remember { mutableIntStateOf(0) }
-    val shift by animateFloatAsState(if (hotFocused) -cwH.toFloat() else 0f, tween(280, easing = EaseOut), label = "rows")
-    val cwAlpha by animateFloatAsState(if (hotFocused) 0f else 1f, tween(200), label = "cw")
+    val shift by animateFloatAsState(if (hotFocused) -cwH.toFloat() else 0f, tween(if (dev.personal.tv.data.DeviceTier.lowEnd) 160 else 240, easing = EaseOut), label = "rows")
+    val cwAlpha by animateFloatAsState(if (hotFocused) 0f else 1f, tween(if (dev.personal.tv.data.DeviceTier.lowEnd) 120 else 180), label = "cw")
 
     Box(Modifier.fillMaxSize()) {
-        Crossfade(backdrop, animationSpec = tween(400), label = "backdrop") { a ->
+        Crossfade(backdrop, animationSpec = tween(dev.personal.tv.data.DeviceTier.crossfadeMs), label = "backdrop") { a ->
             // 有横版剧照铺满；没有就把完整的竖海报摆在右上（继续观看那一行上面），不裁
             if (a != null) Landscape(
                 a, Modifier.fillMaxSize().padding(start = 260.dp, bottom = 130.dp),
                 posterInset = PaddingValues(top = 56.dp, end = Dimens.SafeH, bottom = 84.dp),
             )
         }
-        Box(Modifier.fillMaxSize().drawBehind { drawHomeScrims() })
+        Box(Modifier.fillMaxSize().homeScrims())
 
-        Box(Modifier.padding(start = Dimens.SafeH, top = 100.dp).height(200.dp)) {
+        Box(Modifier.padding(start = Dimens.SafeH, top = 92.dp).height(196.dp)) {
             when {
                 focused != null -> HeroInfo(focused, Store.progress[focused.id], hot.indexOf(focused))
-                Catalog.loading -> T("正在从豆瓣拉最近热门…", 13.sp, Palette.T2)
+                Catalog.loading -> T("正在获取片单…", 13.sp, Palette.T2)
                 Catalog.error != null -> Column {
-                    T("首页没有内容", 20.sp, weight = FontWeight.Bold)
+                    T("首页暂时没有内容", 20.sp, weight = FontWeight.SemiBold)
                     T(Catalog.error!!, 11.sp, Palette.T3, modifier = Modifier.padding(top = 6.dp))
                 }
             }
         }
 
         NoScroll {
-            Box(Modifier.fillMaxSize().padding(top = 300.dp).clipToBounds()) {
+            Box(Modifier.fillMaxSize().padding(top = 296.dp).clipToBounds()) {
             Column(
                 Modifier.wrapContentHeight(Alignment.Top, unbounded = true)
                     .graphicsLayer { translationY = shift }.padding(top = 10.dp),
@@ -163,7 +164,7 @@ fun HomeScreen(mem: FocusMemory) {
                             }
                         }
                     }
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(24.dp))
                 }
 
                 Column(
@@ -214,26 +215,31 @@ fun HomeScreen(mem: FocusMemory) {
     }
 }
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawHomeScrims() {
-    drawRect(
-        Brush.horizontalGradient(
-            // 背景图从左边 260dp 开始：到那儿之前必须全遮住，否则亮的图会露出一条竖边
-            0f to Bg, 0.28f to Bg, 0.6f to Bg.copy(alpha = 0.35f), 0.8f to Color.Transparent,
-        ),
+private fun Modifier.homeScrims() = drawWithCache {
+    val left = Brush.horizontalGradient(
+        // 背景图从左边 260dp 开始：到那儿之前必须全遮住，否则亮的图会露出一条竖边
+        0f to Bg, 0.28f to Bg, 0.6f to Bg.copy(alpha = 0.35f), 0.8f to Color.Transparent,
     )
-    drawRect(
-        Brush.verticalGradient(
-            0f to Color.Transparent, 0.32f to Color.Transparent, 0.52f to Bg.copy(alpha = 0.6f), 0.7f to Bg, 1f to Bg,
-        ),
+    val bottom = Brush.verticalGradient(
+        0f to Color.Transparent, 0.32f to Color.Transparent, 0.52f to Bg.copy(alpha = 0.6f), 0.7f to Bg, 1f to Bg,
     )
-    drawRect(Brush.verticalGradient(0f to Bg.copy(alpha = 0.8f), 0.2f to Color.Transparent))
+    val top = Brush.verticalGradient(0f to Bg.copy(alpha = 0.8f), 0.2f to Color.Transparent)
     // 右上角是时钟和设置；剧照常把片名题字放在这个角，压暗一点免得糊在一起
-    drawRect(Brush.radialGradient(0f to Bg.copy(alpha = 0.92f), 0.45f to Bg.copy(alpha = 0.7f), 1f to Color.Transparent, center = Offset(size.width, 0f), radius = size.width * 0.3f))
+    val corner = Brush.radialGradient(
+        0f to Bg.copy(alpha = 0.92f), 0.45f to Bg.copy(alpha = 0.7f), 1f to Color.Transparent,
+        center = Offset(size.width, 0f), radius = size.width * 0.3f,
+    )
+    onDrawBehind {
+        drawRect(left)
+        drawRect(bottom)
+        drawRect(top)
+        drawRect(corner)
+    }
 }
 
 @Composable
 private fun HeroInfo(t: Title, p: Progress?, hotRank: Int) {
-    Column(Modifier.width(450.dp)) {
+    Column(Modifier.width(540.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(4.dp).background(Palette.Star, CircleShape))
             Spacer(Modifier.width(6.dp))
@@ -267,20 +273,20 @@ private fun HeroInfo(t: Title, p: Progress?, hotRank: Int) {
                 listOfNotNull(t.director.takeIf { it.isNotEmpty() }?.let { "导演 $it" }, t.cast.takeIf { it.isNotEmpty() }?.let { "主演 " + it.joinToString(" / ") })
                     .joinToString("  ·  ")
             }
-            if (line.isNotEmpty()) T(line, 11.sp, Palette.T2, lines = 2, lineHeight = 18.sp, modifier = Modifier.padding(top = 10.dp).width(420.dp))
+            if (line.isNotEmpty()) T(line, 11.sp, Palette.T2, lines = 2, lineHeight = 18.sp, modifier = Modifier.padding(top = 10.dp).width(460.dp))
         }
-        Row(Modifier.padding(top = 15.dp), horizontalArrangement = Arrangement.spacedBy(15.dp)) {
+        Row(Modifier.padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             if (p != null) {
                 val tg = resumeTarget(t, p)
                 Hint("OK", when {
                     tg == null -> "看完了 · 打开详情看更新"
-                    tg.resume -> "从 ${fmtTime(p.positionSec)} 继续"
-                    else -> "播放 " + tg.text(t)
+                    tg.resume -> "从 ${fmtTime(p.positionSec)} 继续播"
+                    else -> "直接播 " + tg.text(t)
                 })
-                Hint("☰", "详情 · 找类似 · 移出列表")
+                Hint("菜单", "详情 · 移出列表")
             } else {
                 Hint("OK", "打开详情")
-                Hint("☰", "找类似 · 加想看 · 不感兴趣")
+                Hint("菜单", "加入想看 · 找类似")
             }
         }
     }

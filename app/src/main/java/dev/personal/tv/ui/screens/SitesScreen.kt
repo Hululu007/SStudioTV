@@ -249,7 +249,7 @@ fun SitesScreen(mem: FocusMemory) {
                     val on = s.key == site?.key
                     if (on) Shown()
                     SiteItem(
-                        SourceSearch.siteLabel(s.name), s.notVideo ?: if (!s.searchable) "只能逛，不能搜" else "", on,
+                        SourceSearch.siteLabel(s.name), s.notVideo ?: if (!s.searchable) "仅浏览" else "", on,
                         Modifier.remembered(mem, "site:${s.key}", isDefault = on).then(if (on) sel else Modifier),
                         onFocus = { hovered = s.key },
                     ) { hovered = null; siteKey = s.key }

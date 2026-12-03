@@ -98,6 +98,7 @@ fun SearchScreen() {
     var src by remember { mutableStateOf<List<dev.personal.tv.data.Title>>(emptyList()) }
     var srcProgress by remember { mutableStateOf(0 to 0) }
     var srcDone by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { SearchIndex.ensureLoaded() }
     // 索引边建边搜：每多两千部重新搜一次
     LaunchedEffect(q, remote, SearchIndex.size / 2000) {
         if (srcQ != q.trim()) { srcQ = null; src = emptyList() }
@@ -121,80 +122,80 @@ fun SearchScreen() {
     BackHandler(enabled = ime) { ime = false; kb?.hide() }
     LaunchedEffect(ime) { if (ime) { delay(80); runCatching { field.requestFocus() }; kb?.show() } }
 
-    Box(
-        Modifier.fillMaxSize().drawBehind {
-            drawRect(Brush.radialGradient(listOf(Color(0x5936545E), Color.Transparent), Offset(size.width * 0.8f, 0f), size.width * 0.55f))
-        },
-    ) {
+    Box(Modifier.fillMaxSize()) {
         // ------------- 左：输入 -------------
-        Column(Modifier.padding(start = Dimens.SafeH, top = 36.dp).width(300.dp)) {
+        Column(Modifier.padding(start = Dimens.SafeH, top = 32.dp).width(304.dp)) {
             Row(
-                Modifier.fillMaxWidth().height(50.dp).background(Palette.Ghost8, RoundedCornerShape(11.dp)).padding(horizontal = 15.dp),
+                Modifier.fillMaxWidth().height(48.dp).background(Palette.Ghost8, RoundedCornerShape(10.dp)).padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Filled.Search, null, Modifier.size(17.dp), tint = Color.White.copy(alpha = 0.6f))
-                Spacer(Modifier.width(9.dp))
+                Icon(Icons.Filled.Search, null, Modifier.size(16.dp), tint = Palette.T2)
+                Spacer(Modifier.width(8.dp))
                 if (ime) {
                     BasicTextField(
                         value = q, onValueChange = { q = it.take(30) },
                         modifier = Modifier.weight(1f).focusRequester(field),
                         singleLine = true,
-                        textStyle = TextStyle(color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold),
+                        textStyle = TextStyle(color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
                         cursorBrush = SolidColor(Color.White),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(onSearch = { kb?.hide() }),
                         decorationBox = { inner ->
-                            Box { if (q.isEmpty()) T("中文、英文片名都行", 13.sp, Palette.T3); inner() }
+                            Box { if (q.isEmpty()) T("输入中文、英文片名或语音说", 12.sp, Palette.T3); inner() }
                         },
                     )
                 } else {
-                    if (q.isEmpty()) T("片名首字母", 13.sp, Palette.T3) else T(q, 22.sp, weight = FontWeight.Bold, spacing = 0.12.em)
+                    if (q.isEmpty()) T("片名首字母，如 KB", 12.sp, Palette.T3) else T(q, 21.sp, weight = FontWeight.SemiBold, spacing = 0.12.em)
                     Cursor()
                     Spacer(Modifier.weight(1f))
                 }
             }
-            Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            // 输入方式切换放在最显眼位置：不习惯首字母的用户一眼就能用系统输入法 / 遥控语音
+            Focusable(
+                { if (!ime) { q = ""; ime = true } else { runCatching { field.requestFocus() }; kb?.show() } },
+                Modifier.padding(top = 10.dp).fillMaxWidth().remembered(mem, "k:ime"),
+                corner = 8.dp, scale = 1.03f, ring = false,
+            ) { f ->
+                Row(
+                    Modifier.fillMaxWidth()
+                        .background(if (f) Color.White else if (ime) Color.White.copy(alpha = 0.16f) else Palette.Ghost6)
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    T(if (ime) "正在使用输入法 / 语音" else "打字或语音搜中文片名", 11.5.sp, if (f) Palette.Bg else Palette.T1, FontWeight.SemiBold)
+                    T("›", 14.sp, if (f) Palette.Bg else Palette.T3)
+                }
+            }
+            Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 KEYS.chunked(6).forEach { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         row.forEach { k ->
                             Key(k, Modifier.weight(1f).remembered(mem, "k:$k", isDefault = k == "A")) { if (ime) { ime = false; q = "" }; if (q.length < 8) q += k }
                         }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Key("空格", Modifier.weight(1f).remembered(mem, "k:space"), 11.sp) { if (q.isNotEmpty() && q.length < 8) q += " " }
                     Key("删除", Modifier.weight(1f).remembered(mem, "k:del"), 11.sp) { q = q.dropLast(1) }
                     Key("清空", Modifier.weight(1f).remembered(mem, "k:clear"), 11.sp) { q = ""; ime = false }
                 }
             }
-            Focusable(
-                { if (!ime) { q = ""; ime = true } else { runCatching { field.requestFocus() }; kb?.show() } },
-                Modifier.padding(top = 13.dp).fillMaxWidth().remembered(mem, "k:ime"),
-                corner = 9.dp, scale = 1.04f, ring = false,
-            ) { f ->
-                Column(
-                    Modifier.fillMaxWidth().background(if (f) Color.White else Color.White.copy(alpha = 0.05f)).padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    T("用输入法打字", 11.5.sp, if (f) Palette.Bg else Palette.T1, FontWeight.SemiBold)
-                    T("中文、英文片名，查全部豆瓣", 9.sp, if (f) Palette.Bg.copy(alpha = 0.6f) else Palette.T3)
-                }
-            }
         }
 
         // ------------- 右：结果 -------------
-        Column(Modifier.padding(start = 388.dp, end = Dimens.SafeH, top = 36.dp)) {
+        Column(Modifier.padding(start = 388.dp, end = Dimens.SafeH, top = 32.dp)) {
             if (q.isEmpty() && Prefs.searched.isNotEmpty()) History(mem)
-            Row(Modifier.height(50.dp).padding(top = 9.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-                T(if (q.isEmpty()) "大家最近在搜" else "「${q.trim()}」的结果", 17.sp, weight = FontWeight.Bold)
-                val building = SearchIndex.progress?.let { " · 片库索引中 $it" }.orEmpty()
+            Row(Modifier.height(48.dp).padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                T(if (q.isEmpty()) "大家最近在搜" else "「${q.trim()}」的结果", 17.sp, weight = FontWeight.SemiBold)
+                val building = SearchIndex.progress?.let { " · 索引更新 $it" }.orEmpty()
                 when {
-                    q.isEmpty() -> T("豆瓣最近热门 · 片库 ${SearchIndex.size} 部$building", 10.5.sp, Palette.T3)
+                    q.isEmpty() -> T("热门影视 · 选字母或点左侧打字搜$building", 10.5.sp, Palette.T3)
                     searching && results.isEmpty() -> T("搜索中…", 10.5.sp, Palette.T3)
-                    results.isEmpty() && remote && srcQ != null -> T("豆瓣上没找到" + if (srcDone) "" else "，正在片源里搜…", 10.5.sp, Palette.T3)
-                    results.isEmpty() && remote -> T("豆瓣上也没找到，换个说法试试", 10.5.sp, Palette.T3)
-                    results.isEmpty() -> T("片库 ${SearchIndex.size} 部里没找到$building。试试「用输入法打字」", 10.5.sp, Palette.T3)
-                    else -> T("${results.size} 部" + if (remote) " · 含豆瓣联想" else " · 在 ${SearchIndex.size} 部片库里找$building", 10.5.sp, Palette.T3)
+                    results.isEmpty() && remote && srcQ != null -> T("豆瓣暂未收录" + if (srcDone) "" else "，正在播放源中查找…", 10.5.sp, Palette.T3)
+                    results.isEmpty() && remote -> T("没找到相关影片，换个片名试试", 10.5.sp, Palette.T3)
+                    results.isEmpty() -> T("本地未匹配$building · 试试「打字或语音搜中文片名」", 10.5.sp, Palette.T3)
+                    else -> T("找到 ${results.size} 部" + if (remote) " · 含豆瓣搜索" else "$building", 10.5.sp, Palette.T3)
                 }
             }
             TopAlignScroll(8.dp) {
@@ -209,9 +210,9 @@ fun SearchScreen() {
                         PosterCell(
                             t, focusModifier = Modifier.remembered(mem, "r:${t.id}"),
                             onClick = { if (q.isNotBlank()) Prefs.addSearched(t.id, t.name); nav.openDetail(t.id) }, onMenu = { nav.posterMenu(t) },
-                            sub = listOf(if (t.year > 0) "${t.year}" else "", t.kind.label, t.region.takeIf { it != "中国大陆" }.orEmpty()).filter { it.isNotEmpty() }.joinToString(" · "),
+                            sub = listOfNotNull(t.year.takeIf { it > 0 }?.toString(), t.kind.label).joinToString(" · "),
                             starScore = true,
-                            badge = if (t.lines > 0) "${t.lines} 线路" else null,
+                            badge = if (t.lines > 0) "${t.lines} 源" else null,
                         )
                     }
                     if (searching && results.size < 5) items(3) { GhostCell() }
@@ -256,9 +257,9 @@ fun SearchScreen() {
 @Composable
 private fun History(mem: dev.personal.tv.ui.components.FocusMemory) {
     val nav = LocalNav.current
-    Row(Modifier.height(50.dp).padding(top = 9.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-        T("最近搜过", 17.sp, weight = FontWeight.Bold)
-        T("OK 打开 · ≡ 删掉这条", 10.5.sp, Palette.T3)
+    Row(Modifier.height(48.dp).padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        T("最近搜过", 17.sp, weight = FontWeight.SemiBold)
+        T("OK 打开 · 菜单键删除", 10.5.sp, Palette.T3)
     }
     LazyRow(
         Modifier.padding(top = 4.dp, bottom = 6.dp),
