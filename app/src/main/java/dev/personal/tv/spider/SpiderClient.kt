@@ -124,7 +124,12 @@ object SpiderClient {
         bound = app.bindService(Intent(app, SpiderService::class.java), conn, Context.BIND_AUTO_CREATE)
     }
 
-    /** App 启动时先拉起插件进程（本地代理也随之起来） */
+    /** 仅记录 ApplicationContext，不立即拉起 :spider 进程 */
+    fun init(ctx: Context) {
+        synchronized(connLock) { app = ctx.applicationContext }
+    }
+
+    /** App 启动首帧后预热拉起插件进程（本地代理也随之起来） */
     fun bind(ctx: Context) {
         synchronized(connLock) { bindLocked(ctx) }
     }
@@ -167,11 +172,17 @@ object SpiderClient {
         }
     }
 
-    /** 界面回到前台时调用（IO 线程）：本地代理把 9978 拿回来 */
-    fun reclaimPort() = runCatching { host().port() }.getOrDefault(0)
+    /** 界面回到前台时调用（IO 线程）：已绑定插件进程时才把 9978 拿回来，避免冷启动抢跑 */
+    fun reclaimPort(): Int {
+        if (!bound && host == null) return 0
+        return runCatching { host().port() }.getOrDefault(0)
+    }
 
     /** 界面退到后台时调用（IO 线程） */
-    fun releasePort() { runCatching { host().releasePort() } }
+    fun releasePort() {
+        val h = host ?: return
+        runCatching { h.releasePort() }
+    }
 
     /** Android 11+ 能查到上一次进程退出的原因：被自己杀、崩溃、ANR… */
     private fun exitReason(): String {

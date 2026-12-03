@@ -244,7 +244,7 @@ fun AppNav() {
                     }
                 }
             } else {
-                Crossfade(targetState = current, animationSpec = tween(220), label = "route") { r ->
+                Crossfade(targetState = current, animationSpec = tween(dev.personal.tv.data.DeviceTier.crossfadeMs), label = "route") { r ->
                     holder.SaveableStateProvider(r.key) {
                         when (r) {
                             Route.Main -> MainScreen()

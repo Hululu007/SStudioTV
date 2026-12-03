@@ -7,10 +7,11 @@ Implements out-of-process CatVod plugin execution across the UI process and the 
 - `[SpiderService.kt:SpiderService]` — Android `Service` running in the `:spider` process; returns an `ISpiderHost.Stub` binder from `[SpiderService.kt:SpiderService.onBind]` implementing `call`, `port`, and `releasePort`.
 - `[SpiderClient.kt:SpiderClient]` — UI-process IPC client singleton:
   - `[SpiderClient.kt:SpiderClient.onDeath]` — `@Volatile` callback receiving human-readable `:spider` process exit reasons.
-  - `[SpiderClient.kt:SpiderClient.bind]` — `bind(ctx: Context)` eagerly binds `SpiderService` with `Context.BIND_AUTO_CREATE`.
+  - `[SpiderClient.kt:SpiderClient.init]` — `init(ctx: Context)` records `applicationContext` without spawning `:spider`.
+  - `[SpiderClient.kt:SpiderClient.bind]` — `bind(ctx: Context)` binds `SpiderService` with `Context.BIND_AUTO_CREATE` (invoked after first frame or on demand by `host()`).
   - `[SpiderClient.kt:SpiderClient.call]` — Blocking RPC method forwarding spider calls and decoding `'0'`/`'F'`/`'1'` responses.
-  - `[SpiderClient.kt:SpiderClient.reclaimPort]` — Blocking call to `ISpiderHost.port()` returning the local proxy port (or `0` on failure).
-  - `[SpiderClient.kt:SpiderClient.releasePort]` — Blocking call to `ISpiderHost.releasePort()` on background transition.
+  - `[SpiderClient.kt:SpiderClient.reclaimPort]` — Blocking call to `ISpiderHost.port()` when already bound/connected (no-op before first bind), returning the local proxy port (or `0` on failure).
+  - `[SpiderClient.kt:SpiderClient.releasePort]` — Blocking call to `ISpiderHost.releasePort()` when connected on background transition.
 - `[PluginSettingsActivity.kt:PluginSettingsActivity]` — Compose `ComponentActivity` hosted in the `:spider` process for plugin configuration screens and QR/dialog interactions; launched via `[PluginSettingsActivity.kt:PluginSettingsActivity.Companion.open]`.
 - `[QuietToasts.kt:QuietToasts]` — Plugin-process Toast silencer singleton exposing `@Volatile var allow: Boolean` (`[QuietToasts.kt:QuietToasts.allow]`) and `[QuietToasts.kt:QuietToasts.install]`.
 

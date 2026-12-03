@@ -101,8 +101,17 @@ object AudioFx {
                 replaceOutputBuffer(n).put(input).flip()
                 return
             }
+            val nightOn = nightPref.raw
+            val levelOn = levelPref.raw
+            val dialogOn = dialogPref.raw
+            // 三个音效都关着时直接透传，省掉低配电视每帧 PCM→Float→DSP→Short 的 CPU 开销
+            if (!nightOn && !levelOn && !dialogOn) {
+                agcDb = 0.0
+                replaceOutputBuffer(n).put(input).flip()
+                return
+            }
             val d = dsp ?: LoudnessDsp(f.sampleRate, f.channelCount).also { dsp = it }
-            d.night = nightPref.raw; d.level = levelPref.raw; d.dialog = dialogPref.raw
+            d.night = nightOn; d.level = levelOn; d.dialog = dialogOn
             val out = replaceOutputBuffer(n)
             val inp = input.order(ByteOrder.nativeOrder())
             val float = f.encoding == C.ENCODING_PCM_FLOAT

@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -35,9 +36,13 @@ object SearchIndex {
     private class Saved(val entries: List<Entry>?, val done: List<String>?, val builtAt: Long)
 
     @Volatile private var entries: List<Entry> = emptyList()
+    @Volatile private var loaded = false
+    @Volatile private var refreshScheduled = false
+    private val loadLock = kotlinx.coroutines.sync.Mutex()
     private val doneQueries = HashSet<String>()
     private var builtAt = 0L
     private lateinit var file: File
+    private var appCtx: Context? = null
 
     /** 已索引多少部 */
     var size by mutableIntStateOf(0)
@@ -64,31 +69,51 @@ object SearchIndex {
 
     private val QUERIES: List<Pair<String, String>> by lazy { buildQueries() }
 
+    /**
+     * 仅登记上下文与落盘路径，冷启动不把上万条索引一次性读进堆内存；
+     * 首次进搜索页或发起搜索时由 [ensureLoaded] 按需异步加载。
+     */
     fun init(ctx: Context) {
+        appCtx = ctx.applicationContext
         file = File(ctx.filesDir, "search-index.json")
-        appScope.launch {
-            runCatching {
-                // 第一次装：先用包里带的种子索引（出包前在模拟器上建好的），装完马上就能搜全量，再在后台慢慢更新
-                // （APK 本身会压缩它；别存成 .gz，打包时会被解开改名）
-                val text = if (file.exists()) file.readText() else runCatching {
-                    ctx.assets.open("search-seed.json").bufferedReader().use { it.readText() }
-                }.onFailure { Log.w(TAG, "seed", it) }.getOrNull()
-                if (text != null) {
-                    val s = gson.fromJson(text, Saved::class.java)
-                    @Suppress("SENSELESS_COMPARISON")
-                    entries = s?.entries.orEmpty().filter { it != null && it.name != null && it.ini != null && it.genres != null }
-                    entries.forEach { Pinyin.prime(it.name, it.ini) }
-                    s.done?.let { doneQueries.addAll(it) }
-                    builtAt = s.builtAt
-                    withContext(Dispatchers.Main) { size = entries.size }
-                    Log.i(TAG, "loaded ${entries.size} (${if (file.exists()) "file" else "seed"})")
-                }
-            }.onFailure { Log.w(TAG, "load", it) }
-            // 冷启动先让首页、找片把网络用完，再慢慢建
-            delay(20_000)
-            val stale = System.currentTimeMillis() - builtAt > 7L * 24 * 3600_000
-            if (stale) { doneQueries.clear() }
-            if (doneQueries.size < QUERIES.size) build()
+    }
+
+    /** 按需加载本地/内置种子索引（并发安全，仅加载一次） */
+    suspend fun ensureLoaded() {
+        if (loaded) return
+        val ctx = appCtx ?: return
+        loadLock.withLock {
+            if (loaded) return
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    // 第一次装：先用包里带的种子索引（出包前在模拟器上建好的），装完马上就能搜全量，再在后台慢慢更新
+                    // （APK 本身会压缩它；别存成 .gz，打包时会被解开改名）
+                    val text = if (file.exists()) file.readText() else runCatching {
+                        ctx.assets.open("search-seed.json").bufferedReader().use { it.readText() }
+                    }.onFailure { Log.w(TAG, "seed", it) }.getOrNull()
+                    if (text != null) {
+                        val s = gson.fromJson(text, Saved::class.java)
+                        @Suppress("SENSELESS_COMPARISON")
+                        entries = s?.entries.orEmpty().filter { it != null && it.name != null && it.ini != null && it.genres != null }
+                        entries.forEach { Pinyin.prime(it.name, it.ini) }
+                        s?.done?.let { doneQueries.addAll(it) }
+                        builtAt = s?.builtAt ?: 0L
+                        withContext(Dispatchers.Main) { size = entries.size }
+                        Log.i(TAG, "loaded ${entries.size} (${if (file.exists()) "file" else "seed"})")
+                    }
+                }.onFailure { Log.w(TAG, "load", it) }
+            }
+            loaded = true
+        }
+        // 低配老电视跳过 47 组全量网络重建（保留内置上万部种子 + 豆瓣在线搜索），避免后台长期占满闪存与 CPU
+        if (!refreshScheduled && !DeviceTier.lowEnd) {
+            refreshScheduled = true
+            appScope.launch {
+                delay(20_000)
+                val stale = System.currentTimeMillis() - builtAt > 7L * 24 * 3600_000
+                if (stale) { doneQueries.clear() }
+                if (doneQueries.size < QUERIES.size) build()
+            }
         }
     }
 

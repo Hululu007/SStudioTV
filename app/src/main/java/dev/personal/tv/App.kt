@@ -32,6 +32,7 @@ class App : Application(), ImageLoaderFactory {
         // 片库和本地记录只在主进程用，插件进程不加载
         if (proc == packageName) {
             installCrashLog()
+            dev.personal.tv.data.DeviceTier.init(this)
             dev.personal.tv.data.Prefs.init(this)
             dev.personal.tv.media.MediaCache.init(this)
             dev.personal.tv.media.Downloads.init(this)
@@ -102,18 +103,22 @@ class App : Application(), ImageLoaderFactory {
         }
     }
 
-    /** 豆瓣图床不带 Referer 返回 418 */
-    override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
-        .okHttpClient {
-            Net.client.newBuilder().addInterceptor { chain ->
-                val req = chain.request()
-                if (req.url.host.endsWith("doubanio.com")) {
-                    chain.proceed(req.newBuilder().header("Referer", Douban.REFERER).header("User-Agent", Douban.UA).build())
-                } else chain.proceed(req)
-            }.build()
-        }
-        .memoryCache { MemoryCache.Builder(this).maxSizePercent(0.2).build() }
-        .diskCache { DiskCache.Builder().directory(cacheDir.resolve("posters")).maxSizeBytes(200L * 1024 * 1024).build() }
-        .crossfade(200)
-        .build()
+    /** 豆瓣图床不带 Referer 返回 418；海报/剧照无透明通道，启用 RGB_565 显存直接减半 */
+    override fun newImageLoader(): ImageLoader {
+        val low = dev.personal.tv.data.DeviceTier.lowEnd
+        return ImageLoader.Builder(this)
+            .okHttpClient {
+                Net.client.newBuilder().addInterceptor { chain ->
+                    val req = chain.request()
+                    if (req.url.host.endsWith("doubanio.com")) {
+                        chain.proceed(req.newBuilder().header("Referer", Douban.REFERER).header("User-Agent", Douban.UA).build())
+                    } else chain.proceed(req)
+                }.build()
+            }
+            .allowRgb565(true)
+            .memoryCache { MemoryCache.Builder(this).maxSizePercent(if (low) 0.14 else 0.20).build() }
+            .diskCache { DiskCache.Builder().directory(cacheDir.resolve("posters")).maxSizeBytes((if (low) 100L else 200L) * 1024 * 1024).build() }
+            .crossfade(if (low) 0 else 120)
+            .build()
+    }
 }

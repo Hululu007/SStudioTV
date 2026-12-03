@@ -68,6 +68,9 @@ object Catalog {
     private val recs = mutableStateMapOf<String, List<String>>()
     private var hotAt = 0L
     private val inflight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** 仅在数据实际改动时递增，供防抖落盘监听，避免每次快照全表扫描 titles.values */
+    private var dirtyVersion by androidx.compose.runtime.mutableIntStateOf(0)
+    private fun markDirty() { dirtyVersion++ }
 
     /** 最近一次拉豆瓣失败的原因，首页没数据时显示 */
     var error by mutableStateOf<String?>(null)
@@ -82,22 +85,30 @@ object Catalog {
     @OptIn(FlowPreview::class)
     fun init(ctx: Context) {
         file = File(ctx.filesDir, "catalog.json")
-        runCatching {
-            if (file.exists()) {
-                val s = gson.fromJson(file.readText(), Saved::class.java)
-                @Suppress("SENSELESS_COMPARISON")
-                s?.titles?.filter { it != null && it.isValid() }?.forEach { titles[it.id] = it }
-                s?.hotTv?.filterNotNull()?.let { hotTv.addAll(it) }
-                s?.hotMovie?.filterNotNull()?.let { hotMovie.addAll(it) }
-                hotAt = s?.hotAt ?: 0L
+        appScope.launch {
+            val loaded = runCatching {
+                if (file.exists()) gson.fromJson(file.readText(), Saved::class.java) else null
+            }.onFailure { Log.w(TAG, "load", it) }.getOrNull()
+            if (loaded != null) {
+                withContext(Dispatchers.Main) {
+                    @Suppress("SENSELESS_COMPARISON")
+                    loaded.titles?.filter { it != null && it.isValid() }?.forEach { t ->
+                        val cur = titles[t.id]
+                        if (cur == null) titles[t.id] = t
+                    }
+                    if (hotTv.isEmpty()) loaded.hotTv?.filterNotNull()?.let { hotTv.addAll(it) }
+                    if (hotMovie.isEmpty()) loaded.hotMovie?.filterNotNull()?.let { hotMovie.addAll(it) }
+                    if (hotAt == 0L) hotAt = loaded.hotAt
+                }
             }
-        }.onFailure { Log.w(TAG, "load", it) }
-        appScope.launch {
-            snapshotFlow { Triple(titles.size, titles.values.count { it.full }, hotTv.size + hotMovie.size) }
-                .drop(1).debounce(2000).collect { save() }
-        }
-        appScope.launch {
+            // 加载完成后再挂落盘监听，防止启动瞬间误写空表；且仅看 O(1) 版本号不扫全表
+            appScope.launch {
+                snapshotFlow { dirtyVersion }
+                    .drop(1).debounce(2500).collect { save() }
+            }
             if (System.currentTimeMillis() - hotAt > 3600_000 || hotTv.isEmpty()) refreshHot()
+            // 给首屏渲染和用户第一时间点播让路，再做连载更新与预取
+            kotlinx.coroutines.delay(if (DeviceTier.lowEnd) 5000L else 2500L)
             refreshAllAiring()
             prefetch()
         }
@@ -105,25 +116,30 @@ object Catalog {
 
     /**
      * 后台预取：首页热门的详情、评分、相似，找片各类别的第一页。
-     * 都会进豆瓣接口的磁盘缓存，之后点进去不用等网络。同时最多 3 个请求。
+     * 都会进豆瓣接口的磁盘缓存，之后点进去不用等网络。低配老电视限制并发和数量，不抢首屏与播放资源。
      */
     private suspend fun prefetch() {
-        val sem = Semaphore(3)
+        val low = DeviceTier.lowEnd
+        val sem = Semaphore(if (low) 1 else 3)
         coroutineScope {
-            listOf("tv" to "电视剧", "movie" to "电影", "tv" to "综艺", "tv" to "动画", "tv" to "纪录片").forEach { (type, tag) ->
-                launch { sem.withPermit { runCatching { browse(type, listOfNotNull(tag), "U", 0, 60, 0f) } } }
+            val cats = if (low) listOf("tv" to "电视剧", "movie" to "电影")
+            else listOf("tv" to "电视剧", "movie" to "电影", "tv" to "综艺", "tv" to "动画", "tv" to "纪录片")
+            cats.forEach { (type, tag) ->
+                launch { sem.withPermit { runCatching { browse(type, listOfNotNull(tag), "U", 0, if (low) 30 else 60, 0f) } } }
             }
-            hot().take(18).forEach { t ->
+            hot().take(if (low) 6 else 18).forEach { t ->
                 launch {
                     sem.withPermit {
                         val full = ensureFull(t.id) ?: t
-                        loadHeat(full)
-                        loadSimilar(full)
+                        if (!low) {
+                            loadHeat(full)
+                            loadSimilar(full)
+                        }
                     }
                 }
             }
         }
-        Log.i(TAG, "prefetch done")
+        Log.i(TAG, "prefetch done (lowEnd=$low)")
     }
 
     private fun save() = runCatching {
@@ -137,11 +153,14 @@ object Catalog {
 
     /** 片源里搜到的（豆瓣没有）：放进片库好打开详情；同 id 已有的照样换成新的（海报、简介可能更全） */
     fun putSource(list: List<Title>) {
+        if (list.isEmpty()) return
         list.forEach { titles[it.id] = it }
+        markDirty()
     }
 
     /** 合并：列表接口的残缺数据不覆盖已经补全的详情，只更新评分和海报 */
     fun put(list: List<Title>) {
+        if (list.isEmpty()) return
         for (t in list) {
             val old = titles[t.id]
             titles[t.id] = when {
@@ -151,6 +170,7 @@ object Catalog {
                 else -> t.copy(poster = t.poster ?: old.poster)
             }
         }
+        markDirty()
     }
 
     /** 线路找到的集数比豆瓣写的多（豆瓣还没更新），按线路的算 */
@@ -158,6 +178,7 @@ object Catalog {
         val t = titles[id] ?: return
         if (!t.isEpisodic || eps <= t.airedEps) return
         titles[id] = t.copy(airedEps = eps, totalEps = maxOf(t.totalEps, eps), schedule = t.schedule.takeIf { eps < t.totalEps })
+        markDirty()
     }
 
     // ---------------------------------------------------------------- 最近热门
@@ -186,6 +207,7 @@ object Catalog {
                 hotMovie.clear(); hotMovie.addAll(mv.map { it.id }.distinct())
                 hotAt = System.currentTimeMillis()
                 error = null
+                markDirty()
             }
         } catch (e: Throwable) {
             Log.w(TAG, "hot", e)
@@ -211,7 +233,7 @@ object Catalog {
                 .onFailure { Log.w(TAG, "detail $id", it) }
                 .getOrNull()?.let { d ->
                     val merged = d.copy(poster = d.poster ?: t.poster)
-                    withContext(Dispatchers.Main) { titles[id] = merged }
+                    withContext(Dispatchers.Main) { titles[id] = merged; markDirty() }
                     merged
                 } ?: t
         }
@@ -233,6 +255,7 @@ object Catalog {
         withContext(Dispatchers.Main) {
             val cur = titles[id] ?: old
             titles[id] = d.copy(poster = d.poster ?: cur.poster).withEpsFrom(cur)
+            markDirty()
         }
     }
 
@@ -300,6 +323,7 @@ object Catalog {
      */
     suspend fun search(q: String, remote: Boolean): List<Title> {
         val key = q.uppercase().replace(" ", "")
+        SearchIndex.ensureLoaded()
         val idx = withContext(Dispatchers.Default) { SearchIndex.search(q) }
         val sug = if (remote) remoteSearch(q) else emptyList()
         // 改表在主线程；匹配、排序（要算拼音首字母）放后台，几千部也不卡遥控器
@@ -385,27 +409,31 @@ object Store {
     @OptIn(FlowPreview::class)
     fun init(ctx: Context) {
         file = File(ctx.filesDir, "store.json")
-        runCatching {
-            if (file.exists()) {
-                val s = gson.fromJson(file.readText(), Saved::class.java)
-                @Suppress("SENSELESS_COMPARISON")
-                s?.progress?.filter { it != null && it.titleId != null }?.forEach { progress[it.titleId] = it }
-                s?.wish?.filterNotNull()?.let { wish.addAll(it) }
-                s?.hidden?.filterNotNull()?.let { hidden.addAll(it) }
-                @Suppress("SENSELESS_COMPARISON")
-                s?.wishOps?.forEach { (k, v) -> if (k != null && v != null) wishOps[k] = v }
-                @Suppress("SENSELESS_COMPARISON")
-                s?.hiddenOps?.forEach { (k, v) -> if (k != null && v != null) hiddenOps[k] = v }
-                // 兼容老版本 store.json：已有条目给一个基准时间戳 1，不覆盖后续真实操作
-                wish.forEach { id -> wishOps.putIfAbsent(id, dev.personal.tv.link.SyncOp(true, 1L)) }
-                hidden.forEach { id -> hiddenOps.putIfAbsent(id, dev.personal.tv.link.SyncOp(true, 1L)) }
-            }
-        }.onFailure {
-            // 读不出来（写坏了）：先把坏文件留一份，别让下一次保存用空表盖掉，以后还能手动救
-            Log.w("Store", "load", it)
-            runCatching { file.renameTo(File(file.parentFile, "store.json.bad-${System.currentTimeMillis()}")) }
-        }
         appScope.launch {
+            val loaded = runCatching {
+                if (file.exists()) gson.fromJson(file.readText(), Saved::class.java) else null
+            }.onFailure {
+                // 读不出来（写坏了）：先把坏文件留一份，别让下一次保存用空表盖掉，以后还能手动救
+                Log.w("Store", "load", it)
+                runCatching { file.renameTo(File(file.parentFile, "store.json.bad-${System.currentTimeMillis()}")) }
+            }.getOrNull()
+            if (loaded != null) {
+                withContext(Dispatchers.Main) {
+                    @Suppress("SENSELESS_COMPARISON")
+                    loaded.progress?.filter { it != null && it.titleId != null }?.forEach {
+                        progress.putIfAbsent(it.titleId, it)
+                    }
+                    loaded.wish?.filterNotNull()?.forEach { if (it !in wish) wish.add(it) }
+                    loaded.hidden?.filterNotNull()?.forEach { if (it !in hidden) hidden.add(it) }
+                    @Suppress("SENSELESS_COMPARISON")
+                    loaded.wishOps?.forEach { (k, v) -> if (k != null && v != null) wishOps.putIfAbsent(k, v) }
+                    @Suppress("SENSELESS_COMPARISON")
+                    loaded.hiddenOps?.forEach { (k, v) -> if (k != null && v != null) hiddenOps.putIfAbsent(k, v) }
+                    // 兼容老版本 store.json：已有条目给一个基准时间戳 1，不覆盖后续真实操作
+                    wish.forEach { id -> wishOps.putIfAbsent(id, dev.personal.tv.link.SyncOp(true, 1L)) }
+                    hidden.forEach { id -> hiddenOps.putIfAbsent(id, dev.personal.tv.link.SyncOp(true, 1L)) }
+                }
+            }
             snapshotFlow {
                 Saved(progress.values.toList(), wish.toList(), hidden.toList(), wishOps.toMap(), hiddenOps.toMap())
             }.drop(1).debounce(800).collect { saved ->

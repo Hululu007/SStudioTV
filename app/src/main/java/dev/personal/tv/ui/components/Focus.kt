@@ -55,8 +55,10 @@ import kotlinx.coroutines.delay
  */
 class FocusMemory {
     var lastKey: String? = null
-    var pending: Boolean = true
-        set(v) { field = v; if (v) restored = false }
+    private var _pending by mutableStateOf(true)
+    var pending: Boolean
+        get() = _pending
+        set(v) { _pending = v; if (v) restored = false }
     /** 本轮恢复中，记住的那个元素已经拿到过焦点（兜底元素就别再抢了） */
     var restored: Boolean = false
 }
@@ -69,26 +71,29 @@ class FocusMemory {
 fun Modifier.remembered(mem: FocusMemory, key: String, isDefault: Boolean = false): Modifier = composed {
     val req = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        if (!mem.pending) return@LaunchedEffect
-        val mine = mem.lastKey == key
-        if (!mine && !isDefault) return@LaunchedEffect
-        if (!mine && mem.lastKey != null) delay(160) // 先让记住的那个元素抢
-        // 刚启动时窗口拿到焦点会把焦点交给第一个可聚焦元素（标签栏），所以要确认真的拿到了，没拿到就再要一次
-        var hadAt = 0L
-        repeat(10) {
-            val now = withFrameNanos { it }
-            if (!mine && mem.restored) return@LaunchedEffect
-            if (!focused) {
-                // 拿到过之后又丢了：250ms 内多半是窗口抢走的，再要回来；再晚就是用户自己按的，不抢
-                if (hadAt != 0L && now - hadAt > 250_000_000L) { mem.pending = false; return@LaunchedEffect }
-                runCatching { req.requestFocus() }
+    val needRestore = mem.pending && (mem.lastKey == key || isDefault)
+    if (needRestore) {
+        LaunchedEffect(key, mem.pending) {
+            if (!mem.pending) return@LaunchedEffect
+            val mine = mem.lastKey == key
+            if (!mine && !isDefault) return@LaunchedEffect
+            if (!mine && mem.lastKey != null) delay(160) // 先让记住的那个元素抢
+            // 刚启动时窗口拿到焦点会把焦点交给第一个可聚焦元素（标签栏），所以要确认真的拿到了，没拿到就再要一次
+            var hadAt = 0L
+            repeat(10) {
+                val now = withFrameNanos { it }
+                if (!mine && mem.restored) return@LaunchedEffect
+                if (!focused) {
+                    // 拿到过之后又丢了：250ms 内多半是窗口抢走的，再要回来；再晚就是用户自己按的，不抢
+                    if (hadAt != 0L && now - hadAt > 250_000_000L) { mem.pending = false; return@LaunchedEffect }
+                    runCatching { req.requestFocus() }
+                }
+                val t = withFrameNanos { it }
+                if (focused) { if (hadAt == 0L) hadAt = t; if (mine) mem.restored = true }
+                delay(60)
             }
-            val t = withFrameNanos { it }
-            if (focused) { if (hadAt == 0L) hadAt = t; if (mine) mem.restored = true }
-            delay(60)
+            mem.pending = false
         }
-        mem.pending = false
     }
     this.focusRequester(req).onFocusChanged {
         focused = it.isFocused
@@ -156,11 +161,13 @@ fun Focusable(
     content: @Composable BoxScope.(focused: Boolean) -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val p by animateFloatAsState(if (focused) 1f else 0f, tween(180, easing = EaseOut), label = "focus")
+    val p by animateFloatAsState(if (focused) 1f else 0f, tween(dev.personal.tv.data.DeviceTier.focusAnimMs, easing = EaseOut), label = "focus")
     val density = LocalDensity.current
-    val gap = with(density) { 1.5.dp.toPx() }
-    val w = with(density) { 2.dp.toPx() }
-    val r = with(density) { corner.toPx() }
+    val gap = remember(density) { with(density) { 1.5.dp.toPx() } }
+    val w = remember(density) { with(density) { 2.dp.toPx() } }
+    val r = remember(density, corner) { with(density) { corner.toPx() } }
+    val strokeGap = remember(gap) { Stroke(gap) }
+    val strokeRing = remember(w) { Stroke(w) }
     val shape = remember(corner) { RoundedCornerShape(corner) }
     Box(
         modifier
@@ -181,12 +188,12 @@ fun Focusable(
                     val o1 = gap / 2
                     drawRoundRect(
                         Palette.Bg.copy(alpha = p), Offset(-o1, -o1), Size(size.width + 2 * o1, size.height + 2 * o1),
-                        CornerRadius(r + o1), style = Stroke(gap),
+                        CornerRadius(r + o1), style = strokeGap,
                     )
                     val o2 = gap + w / 2
                     drawRoundRect(
                         Color.White.copy(alpha = p), Offset(-o2, -o2), Size(size.width + 2 * o2, size.height + 2 * o2),
-                        CornerRadius(r + o2), style = Stroke(w),
+                        CornerRadius(r + o2), style = strokeRing,
                     )
                 }
             }

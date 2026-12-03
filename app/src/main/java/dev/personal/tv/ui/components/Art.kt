@@ -6,8 +6,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -68,7 +68,31 @@ private val SIL = listOf(
     33.5f to 47f, 47f to 44f, 55f to 60f, 66f to 38f, 74f to 56f, 86f to 46f, 100f to 54f, 100f to 100f, 0f to 100f,
 )
 
-fun Modifier.art(art: ArtStyle, silhouette: Boolean = true) = drawBehind { drawArt(art, silhouette) }
+fun Modifier.art(art: ArtStyle, silhouette: Boolean = true) = drawWithCache {
+    val bg = Brush.verticalGradient(0f to art.top, 0.55f to art.mid, 1f to art.bottom)
+    val glows = art.glows.map { g ->
+        val c = Offset(size.width * g.x, size.height * g.y)
+        val r = g.r * max(size.width, size.height)
+        Triple(Brush.radialGradient(listOf(g.color, g.color.copy(alpha = 0f)), center = c, radius = r), r, c)
+    }
+    val silPath = if (silhouette) {
+        val bandTop = size.height * 0.6f
+        val bandH = size.height * 0.4f
+        Path().apply {
+            SIL.forEachIndexed { i, (x, y) ->
+                val px = size.width * x / 100f
+                val py = bandTop + bandH * y / 100f
+                if (i == 0) moveTo(px, py) else lineTo(px, py)
+            }
+            close()
+        }
+    } else null
+    onDrawBehind {
+        drawRect(bg)
+        for ((brush, r, c) in glows) drawCircle(brush = brush, radius = r, center = c)
+        if (silPath != null) drawPath(silPath, art.sil)
+    }
+}
 
 /** 海报：渐变 + 竖排感的衬线片名 */
 @Composable
@@ -123,7 +147,7 @@ fun Landscape(
     val still = dev.personal.tv.data.Stills.get(t)
     val ctx = androidx.compose.ui.platform.LocalContext.current
     Box(modifier.art(t.art, silhouette = false).clipToBounds()) {
-        androidx.compose.animation.Crossfade(still, animationSpec = androidx.compose.animation.core.tween(350), label = "still") { s ->
+        androidx.compose.animation.Crossfade(still, animationSpec = androidx.compose.animation.core.tween(dev.personal.tv.data.DeviceTier.crossfadeMs), label = "still") { s ->
             Box(Modifier.fillMaxSize()) {
                 if (s != null) {
                     AsyncImage(

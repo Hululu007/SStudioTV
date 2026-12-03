@@ -29,8 +29,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 插件进程（含本地代理 9978）先拉起来
-        SpiderClient.bind(this)
+        SpiderClient.init(applicationContext)
         // 电视用遥控器界面（强制横屏、按 960×540 排）；手机、平板用触屏界面（正常密度，浏览时竖屏，播放时横屏）
         val phone = UiMode.phone(this)
         isPhoneMode = phone
@@ -56,6 +55,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             if (phone) PhoneTheme { PhoneApp() }
             else AppTheme { AppNav() }
+        }
+        // 等首帧提交后再异步预热 :spider 插件进程，不与冷启动首屏抢 CPU 和内存（若用户立刻点播，SpiderClient 也会按需自动拉起）
+        val appCtx = applicationContext
+        window.decorView.post {
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                if (dev.personal.tv.data.DeviceTier.lowEnd) kotlinx.coroutines.delay(800)
+                SpiderClient.bind(appCtx)
+            }
         }
         // 只在 debug 包里：adb 广播驱动源调试，批量试站点
         if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
