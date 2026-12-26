@@ -239,7 +239,11 @@ private fun SiteFind() {
     val basePage = remember(cfgUrl, site.key, cls, folder) {
         SitePages.get("$cfgUrl|${site.key}|$cls" + (folder?.let { "|f:$it" } ?: ""))
     }
-    val activeFilters = if (cls != HOME && folder == null) (head.filters[cls] ?: basePage.filters[cls]).orEmpty() else emptyList()
+    val classes = head.classes.orEmpty()
+    val clsName = classes.firstOrNull { it.id == cls }?.name.orEmpty()
+    val activeFilters = if (folder == null) {
+        SiteFilterLogic.resolveFilters(head.filters, basePage.filters, cls, clsName)
+    } else emptyList()
     val filterStoreKey = "$cfgUrl|${site.key}|$cls"
     val selectedFilters = if (activeFilters.isNotEmpty()) SiteFilterStore.get(filterStoreKey) else emptyMap()
     val effectiveExtend = SiteFilterLogic.effectiveExtend(activeFilters, selectedFilters)
@@ -248,7 +252,10 @@ private fun SiteFind() {
         SitePages.get("$cfgUrl|${site.key}|$cls" + (folder?.let { "|f:$it" } ?: "") + extendSuffix)
     }
     fun load(p: dev.personal.tv.ui.screens.SitePage, c: String, ext: Map<String, String> = emptyMap()) =
-        p.load(ctx, scope, site, c, ext) { first -> if (cls == HOME && trailS.isEmpty() && siteKey.let { it == null || it == site.key }) cls = first }
+        p.load(
+            ctx, scope, site, c, ext,
+            onFilters = { fresh -> if (fresh.isNotEmpty()) head.filters = head.filters + fresh },
+        ) { first -> if (cls == HOME && trailS.isEmpty() && siteKey.let { it == null || it == site.key }) cls = first }
     LaunchedEffect(head) { if (head.classes == null) load(head, HOME) }
     LaunchedEffect(page) {
         if (page !== head && page.items.isEmpty() && !page.end) {
@@ -268,7 +275,6 @@ private fun SiteFind() {
             Pill(SourceSearch.siteLabel(site.name), true, dropdown = true, strong = true) { picking = true }
             Tx("${list.size} 个站点 · 「${Sources.name}」", 11.5.sp, Palette.T3, modifier = Modifier.padding(start = 10.dp))
         }
-        val classes = head.classes.orEmpty()
         if (classes.isNotEmpty()) {
             val ids = listOf(HOME) + classes.map { it.id }
             val names = listOf("首页") + classes.map { it.name }

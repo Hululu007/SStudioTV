@@ -169,4 +169,21 @@ class SiteFilterTest {
         val s4 = SiteFilterLogic.select(filters, s3, "area", 0)
         assertFalse(SiteFilterLogic.effectiveExtend(filters, s4).isNotEmpty())
     }
+
+    @Test fun parseFiltersSupportsTopLevelArrayInlineClassFiltersAndResolveFallback() {
+        // 1. categoryContent 顶层数组 filters 归入 "*"
+        val arrJson = """{"list":[],"filters":[{"key":"area","name":"地区","value":[{"n":"全部","v":""},{"n":"香港","v":"hk"}]}]}"""
+        val arrPage = VodJson.page(arrJson)
+        assertEquals(1, arrPage.filters["*"]?.size)
+
+        // 2. class 分类项内联自带 filters
+        val inlineJson = """{"class":[{"type_id":"10","type_name":"电影","filters":[{"key":"year","name":"年份","value":[{"n":"全部","v":""},{"n":"2026","v":"2026"}]}]}],"list":[]}"""
+        val inlinePage = VodJson.page(inlineJson)
+        assertEquals("year", inlinePage.filters["10"]?.single()?.key)
+
+        // 3. SiteFilterLogic.resolveFilters 按 tid -> name -> "*" 逐级回落
+        val byName = mapOf("电影" to arrPage.filters["*"]!!)
+        assertEquals("area", SiteFilterLogic.resolveFilters(byName, emptyMap(), "1", "电影").single().key)
+        assertEquals("area", SiteFilterLogic.resolveFilters(emptyMap(), arrPage.filters, "1", "电影").single().key)
+    }
 }

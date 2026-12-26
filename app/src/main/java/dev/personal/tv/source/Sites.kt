@@ -154,8 +154,11 @@ class JarSite(private val jar: String, private val md5: String?, private val cfg
     override fun home(): VodPage {
         val p = VodJson.page(call("home"))
         if (p.list.isNotEmpty()) return p
-        val more = runCatching { VodJson.page(call("homeVideo")).list }.getOrDefault(emptyList())
-        return if (more.isEmpty()) p else VodPage(p.classes, more, p.ratio, p.filters)
+        val morePage = runCatching { VodJson.page(call("homeVideo")) }.getOrNull()
+        val more = morePage?.list.orEmpty()
+        val mergedFilters = if (morePage != null && morePage.filters.isNotEmpty()) p.filters + morePage.filters else p.filters
+        return if (more.isEmpty() && mergedFilters == p.filters) p
+        else VodPage(p.classes, more.ifEmpty { p.list }, p.ratio ?: morePage?.ratio, mergedFilters)
     }
     override fun category(tid: String, page: Int, extend: Map<String, String>): VodPage {
         val clean = extend.filter { (k, v) -> k.isNotBlank() && v.isNotEmpty() }

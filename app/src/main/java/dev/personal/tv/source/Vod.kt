@@ -114,30 +114,62 @@ object VodJson {
      * 解析 TVBox 标准 filters 结构：{"<type_id>": [{"key":"area","name":"地区","value":[{"n":"全部","v":""}, ...]}]}。
      * 兼容常见片源差异：
      * - filters 为转义 JSON 字符串；
+     * - filters 为顶层数组（部分站点在 categoryContent 直接返回数组而非按 tid 分组的对象）→ 归入通配键 "*"；
+     * - 分类 class 列表项内联 filters / filter 数组 → 自动挂载到对应 type_id；
      * - 某分类下为单个对象而非数组；
      * - 选项字段用 n/v、name/value 或 title/value，v 为数字或缺失；
      * - 过滤空选项与无意义的单空项维度，并按 v 去重保序。
      */
     internal fun parseFilters(o: JsonObject): Map<String, List<VodFilter>> {
-        val raw = o.get("filters") ?: return emptyMap()
-        val fObj = when {
-            raw.isJsonObject -> raw.asJsonObject
-            raw.isJsonPrimitive && raw.asJsonPrimitive.isString -> root(raw.asString)
-            else -> null
-        } ?: return emptyMap()
         val out = LinkedHashMap<String, List<VodFilter>>()
-        for ((rawTid, elem) in fObj.entrySet()) {
-            val tid = rawTid.trim()
+        // 1. 先检查 class 数组里各分类是否内联自带 filters / filter
+        for (clsElem in o.arr("class")) {
+            val co = clsElem.obj() ?: continue
+            val tid = co.str("type_id")?.trim().orEmpty()
             if (tid.isEmpty()) continue
-            val groupElems: List<JsonElement> = when {
-                elem.isJsonArray -> elem.asJsonArray.toList()
-                elem.isJsonObject -> listOf(elem)
-                else -> emptyList()
-            }
-            val parsed = groupElems.mapNotNull { parseFilterGroup(it.obj()) }
+            val inlineRaw = co.get("filters") ?: co.get("filter") ?: continue
+            val parsed = parseFilterGroupList(inlineRaw)
             if (parsed.isNotEmpty()) out[tid] = parsed
         }
+        // 2. 再解析顶层 filters 字段（对象 / 数组 / 转义 JSON 字符串）
+        val raw = o.get("filters") ?: o.get("filter") ?: return out
+        val resolved: JsonElement = when {
+            raw.isJsonObject || raw.isJsonArray -> raw
+            raw.isJsonPrimitive && raw.asJsonPrimitive.isString -> {
+                val s = raw.asString.trim()
+                runCatching { JsonParser.parseReader(JsonReader(StringReader(s)).apply { isLenient = true }) }.getOrNull()
+                    ?: return out
+            }
+            else -> return out
+        }
+        when {
+            resolved.isJsonArray -> {
+                val parsed = parseFilterGroupList(resolved)
+                if (parsed.isNotEmpty()) out["*"] = parsed
+            }
+            resolved.isJsonObject -> {
+                for ((rawTid, elem) in resolved.asJsonObject.entrySet()) {
+                    val tid = rawTid.trim()
+                    if (tid.isEmpty()) continue
+                    val parsed = parseFilterGroupList(elem)
+                    if (parsed.isNotEmpty()) out[tid] = parsed
+                }
+            }
+        }
         return out
+    }
+
+    private fun parseFilterGroupList(elem: JsonElement): List<VodFilter> {
+        val actual = if (elem.isJsonPrimitive && elem.asJsonPrimitive.isString) {
+            runCatching { JsonParser.parseReader(JsonReader(StringReader(elem.asString)).apply { isLenient = true }) }.getOrNull()
+                ?: return emptyList()
+        } else elem
+        val groupElems: List<JsonElement> = when {
+            actual.isJsonArray -> actual.asJsonArray.toList()
+            actual.isJsonObject -> listOf(actual)
+            else -> emptyList()
+        }
+        return groupElems.mapNotNull { parseFilterGroup(it.obj()) }
     }
 
     private fun parseFilterGroup(fo: JsonObject?): VodFilter? {
