@@ -1,5 +1,8 @@
 package dev.personal.tv.ui.phone
 
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -70,13 +73,17 @@ import dev.personal.tv.link.LinkQr
 import dev.personal.tv.link.PlaybackState
 import dev.personal.tv.link.SourcesResponse
 import dev.personal.tv.link.TvLinkClient
+import dev.personal.tv.media.OnlineSubtitle
+import dev.personal.tv.media.SubtitleSearch
 import dev.personal.tv.source.Eps
 import dev.personal.tv.ui.LocalNav
 import dev.personal.tv.ui.Navigator
 import dev.personal.tv.ui.theme.Palette
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** 供详情页、播放页调用的一键投屏接力播 */
 fun castTitleToTv(
@@ -254,7 +261,15 @@ fun PhoneTvRemote() {
                     }
                 }
 
-                // 3. 手机打字发片到电视
+                // 3. 推送外挂字幕到电视（电视正在播放时随时发本地字幕或在线搜字幕）
+                if (st?.playback != null) {
+                    PushSubtitleCard(
+                        pb = st.playback,
+                        onAdjustBottom = { pct -> sendCmd(ControlRequest("sub_bottom", bottomPct = pct)) },
+                    )
+                }
+
+                // 4. 手机打字发片到电视
                 SendSearchCard(
                     onSend = { q -> sendCmd(ControlRequest("search", query = q)) },
                 )
@@ -522,6 +537,117 @@ private fun NowPlayingCard(
                 listOf(1f, 1.25f, 1.5f, 2f).forEach { sp ->
                     val on = kotlin.math.abs(pb.speed - sp) < 0.05f
                     Pill("${if (sp == sp.toInt().toFloat()) sp.toInt() else sp}x", on) { onSpeed(sp) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PushSubtitleCard(
+    pb: PlaybackState,
+    onAdjustBottom: (Int) -> Unit,
+) {
+    val nav = LocalNav.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var searching by remember { mutableStateOf(false) }
+    var pushing by remember { mutableStateOf(false) }
+    var hits by remember { mutableStateOf<List<OnlineSubtitle>?>(null) }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null || pushing) return@rememberLauncherForActivityResult
+        pushing = true
+        scope.launch {
+            runCatching {
+                val (name, ext, utf8) = withContext(Dispatchers.IO) {
+                    val docName = runCatching {
+                        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                            if (c.moveToFirst()) c.getString(0) else null
+                        }
+                    }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/') ?: "local.srt"
+                    val raw = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: error("无法读取字幕文件")
+                    val (normExt, text) = SubtitleSearch.extractAndDecodeUtf8(raw, docName)
+                    Triple(docName, normExt, text)
+                }
+                TvLinkClient.pushSubtitle(name = name, format = ext, content = utf8).getOrThrow()
+            }.fold(
+                { msg -> nav.toast(msg) },
+                { e -> nav.toast("推送失败：${e.message?.take(56)}") },
+            )
+            pushing = false
+        }
+    }
+
+    Card {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Tx("电视字幕", 14.sp, weight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Tx("支持 srt / ass / vtt / zip", 11.sp, Palette.T3)
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                RemoteBtn(if (pushing) "推送中…" else "推本机字幕", Modifier.weight(1f), enabled = !pushing) {
+                    filePicker.launch(arrayOf("*/*"))
+                }
+                RemoteBtn(if (searching) "搜索中…" else "在线搜字幕", Modifier.weight(1f), enabled = !searching) {
+                    searching = true
+                    scope.launch {
+                        hits = runCatching {
+                            SubtitleSearch.search(pb.titleName, pb.ep, pb.episodeCount > 1, pb.durMs)
+                        }.getOrDefault(emptyList())
+                        searching = false
+                    }
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Tx("电视位置", 12.sp, Palette.T3)
+                listOf("黑边 2%" to 2, "偏低 6%" to 6, "偏高 12%" to 12).forEach { (label, pct) ->
+                    Pill(label, false) { onAdjustBottom(pct) }
+                }
+            }
+            hits?.let { list ->
+                if (list.isEmpty() && !searching) {
+                    Tx("未搜到「${pb.titleName}」的在线字幕，可直接点左侧推本机字幕", 11.5.sp, Palette.T3)
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        list.take(6).forEach { item ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(PC.Card2)
+                                    .clickable(enabled = !pushing) {
+                                        pushing = true
+                                        scope.launch {
+                                            TvLinkClient.pushSubtitle(name = item.name, format = item.ext, url = item.url).fold(
+                                                { msg -> nav.toast(msg) },
+                                                { e -> nav.toast("推送失败：${e.message?.take(56)}") },
+                                            )
+                                            pushing = false
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Tx(item.name.take(36), 12.5.sp, Palette.T1, FontWeight.Medium)
+                                    Tx(item.detail(pb.durMs), 10.5.sp, Palette.T3)
+                                }
+                                SmallChip("推电视", accent = true) {
+                                    if (pushing) return@SmallChip
+                                    pushing = true
+                                    scope.launch {
+                                        TvLinkClient.pushSubtitle(name = item.name, format = item.ext, url = item.url).fold(
+                                            { msg -> nav.toast(msg) },
+                                            { e -> nav.toast("推送失败：${e.message?.take(56)}") },
+                                        )
+                                        pushing = false
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

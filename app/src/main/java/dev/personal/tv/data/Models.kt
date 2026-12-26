@@ -175,6 +175,18 @@ data class SkipSpec(
     val outroSec: Int = 0,
 )
 
+/** 单剧记忆的播放偏好（画面比例 / 倍速 / 字幕时间轴偏移），避免切完一部老片的比例污染下一部电影 */
+data class TitlePlayPref(
+    /** null = 跟随全局默认（自适应） */
+    val aspectMode: Int? = null,
+    /** null = 默认 1.0x */
+    val speed: Float? = null,
+    /** 字幕时间轴偏移（毫秒），同剧切集自动延续 */
+    val subOffsetMs: Long = 0L,
+) {
+    val isDefault: Boolean get() = aspectMode == null && (speed == null || speed == 1f) && subOffsetMs == 0L
+}
+
 data class Glow(val x: Float, val y: Float, val r: Float, val color: Color)
 
 enum class ArtStyle(val top: Color, val mid: Color, val bottom: Color, val sil: Color, val glows: List<Glow>) {

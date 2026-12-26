@@ -81,16 +81,27 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
 import dev.personal.tv.data.Catalog
 import dev.personal.tv.data.Prefs
 import dev.personal.tv.data.Store
 import dev.personal.tv.media.AspectMode
+import dev.personal.tv.media.DecodeMode
+import dev.personal.tv.media.OnlineSubtitle
+import dev.personal.tv.media.PlaybackSpeeds
 import dev.personal.tv.media.SkipLogic
 import dev.personal.tv.media.SubtitleOffset
+import dev.personal.tv.media.SubtitleSearch
 import dev.personal.tv.media.SubtitleStyle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import dev.personal.tv.source.Eps
 import dev.personal.tv.source.Lines
 import dev.personal.tv.source.PlayLine
@@ -110,7 +121,6 @@ import kotlinx.coroutines.delay
 import kotlin.math.abs
 
 private enum class Panel { EPISODES, LINES, SUBTITLES, SPEED }
-private val SPEEDS = listOf(0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
 
 /**
  * 播放页（手机）：横屏全屏。线路、解析、换线和电视共用 [PlaySession]。
@@ -167,10 +177,13 @@ fun PhonePlayer(r: Route.Player) {
     val dur = (ps.durMs / 1000).toInt()
     fun touch() { ps.touch(); poke = System.nanoTime() }
 
-    val aspect = AspectMode.of(Prefs.aspectMode)
-    val subSize = Prefs.subSize
+    val aspect = ps.aspectMode
+    val subSizePct = Prefs.subSizePct
     val subStyle = Prefs.subStyle
-    val subBottom = Prefs.subBottom
+    val subBottomPct = Prefs.subBottomPct
+    val subEmbedded = Prefs.subEmbeddedStyle
+    val curPlayer = ps.player
+    val curCues = ps.cues
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -180,18 +193,33 @@ fun PhonePlayer(r: Route.Player) {
                         useController = false
                         resizeMode = aspect.resizeMode()
                         layoutParams = ViewGroup.LayoutParams(-1, -1)
-                        player = ps.player
+                        player = curPlayer
                         setKeepContentOnPlayerReset(false)
-                        SubtitleStyle.applyTo(this, subSize, subStyle, subBottom)
+                        SubtitleStyle.hideEmbeddedSubtitle(this)
                     }
                 },
                 update = {
                     it.keepScreenOn = ps.awake
+                    if (it.player !== curPlayer) it.player = curPlayer
                     if (it.resizeMode != aspect.resizeMode()) it.resizeMode = aspect.resizeMode()
-                    SubtitleStyle.applyTo(it, subSize, subStyle, subBottom)
+                    SubtitleStyle.hideEmbeddedSubtitle(it)
                 },
                 onRelease = { it.player = null },
                 modifier = aspect.containerModifier(),
+            )
+            AndroidView(
+                factory = {
+                    SubtitleView(it).apply {
+                        layoutParams = ViewGroup.LayoutParams(-1, -1)
+                        SubtitleStyle.apply(this, subSizePct, subStyle, subBottomPct, subEmbedded)
+                        setCues(curCues)
+                    }
+                },
+                update = { sv ->
+                    SubtitleStyle.apply(sv, subSizePct, subStyle, subBottomPct, subEmbedded)
+                    sv.setCues(curCues)
+                },
+                modifier = Modifier.fillMaxSize(),
             )
         }
         if (ps.status != null && ps.posMs == 0L || ps.fail != null) {
@@ -302,6 +330,8 @@ fun PhonePlayer(r: Route.Player) {
                     Column(Modifier.weight(1f).padding(start = 4.dp)) {
                         Tx(t.name + if (t.isEpisodic) "  " + ps.epText() else "", 16.sp, Color.White, FontWeight.Bold)
                         Tx(ps.line?.let { "${it.siteName} · ${it.flag}" } ?: "还没有线路", 11.5.sp, Palette.T2)
+                        val statsText = ps.mediaStats?.summary(ps.rate).orEmpty()
+                        if (statsText.isNotEmpty()) Tx(statsText, 10.sp, Palette.T3)
                     }
                     Box(
                         Modifier
@@ -637,11 +667,38 @@ private fun LinePanel(ps: PlaySession, pos: Int, pick: (PlayLine) -> Unit) {
     }
 }
 
-/** 字幕面板：轨道切换 + 样式 + 时间轴偏移 */
+/** 字幕面板：轨道切换 + 在线搜字幕 + 选本机字幕 + 连续样式定位 + 时间轴偏移 */
 @Composable
 private fun SubtitlePanel(ps: PlaySession) {
     val nav = LocalNav.current
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 20.dp)) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var onlineSubs by remember { mutableStateOf<List<OnlineSubtitle>?>(null) }
+    var searching by remember { mutableStateOf(false) }
+    var loadingId by remember { mutableStateOf<String?>(null) }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                val (displayName, bytes) = withContext(Dispatchers.IO) {
+                    val name = queryDocumentName(ctx, uri) ?: "local.srt"
+                    val data = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: error("无法读取该文件")
+                    name to data
+                }
+                SubtitleSearch.saveLocalBytes(ctx, displayName, bytes)
+            }.fold(
+                { tr ->
+                    val ok = ps.addExternalSubtitle(tr)
+                    nav.toast(if (ok) "已加载本地字幕：${tr.name}" else "当前视频尚未就绪")
+                },
+                { e -> nav.toast("加载失败：${e.message?.take(56)}") },
+            )
+        }
+    }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
         PanelTitle("字幕", if (ps.subtitleTracks.isEmpty()) "当前片源未检测到字幕轨" else "${ps.subtitleTracks.size} 条字幕轨")
         if (ps.subtitleTracks.isNotEmpty()) {
             val offSelected = ps.subtitleDisabled || ps.subtitleTracks.none { it.selected }
@@ -651,13 +708,65 @@ private fun SubtitlePanel(ps: PlaySession) {
                 PhoneTrackRow(tr.label, tr.detail, isOn) { ps.selectSubtitle(tr) }
             }
         }
-        Tx("字号", 13.sp, Palette.T3, FontWeight.SemiBold, modifier = Modifier.padding(start = 20.dp, top = 16.dp, bottom = 6.dp))
-        PhoneChoiceRow(SubtitleStyle.SIZES.map { it.first }, Prefs.subSize) { Prefs.subSize = it }
+        Tx("外挂字幕", 13.sp, Palette.T3, FontWeight.SemiBold, modifier = Modifier.padding(start = 20.dp, top = 14.dp, bottom = 6.dp))
+        Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            PhoneActionChip(if (searching) "搜索中…" else "在线搜字幕", Modifier.weight(1f)) {
+                if (searching) return@PhoneActionChip
+                searching = true
+                scope.launch {
+                    onlineSubs = runCatching {
+                        SubtitleSearch.search(ps.t.name, ps.epNumber, ps.t.isEpisodic, ps.durMs)
+                    }.getOrDefault(emptyList())
+                    searching = false
+                }
+            }
+            PhoneActionChip("选本机文件", Modifier.weight(1f)) {
+                filePicker.launch(arrayOf("*/*"))
+            }
+        }
+        onlineSubs?.let { hits ->
+            if (hits.isEmpty() && !searching) {
+                Tx("未搜到匹配的在线字幕", 11.5.sp, Palette.T3, modifier = Modifier.padding(start = 20.dp, top = 6.dp))
+            } else {
+                hits.take(8).forEach { item ->
+                    val busy = loadingId == item.id
+                    PhoneTrackRow(
+                        item.name.take(36),
+                        if (busy) "正在下载转码…" else item.detail(ps.durMs),
+                        false,
+                    ) {
+                        if (loadingId != null) return@PhoneTrackRow
+                        loadingId = item.id
+                        scope.launch {
+                            runCatching { SubtitleSearch.downloadToLocal(ctx, item) }.fold(
+                                { tr ->
+                                    val ok = ps.addExternalSubtitle(tr)
+                                    nav.toast(if (ok) "已加载字幕：${tr.name}" else "当前视频尚未就绪")
+                                },
+                                { e -> nav.toast("加载失败：${e.message?.take(48)}") },
+                            )
+                            loadingId = null
+                        }
+                    }
+                }
+            }
+        }
+        Tx("位置（${SubtitleStyle.formatBottom(Prefs.subBottomPct)}）", 13.sp, Palette.T3, FontWeight.SemiBold, modifier = Modifier.padding(start = 20.dp, top = 16.dp, bottom = 6.dp))
+        Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            PhoneActionChip("下移 −1%", Modifier.weight(1f)) { Prefs.subBottomPct = SubtitleStyle.clampBottomPct(Prefs.subBottomPct - SubtitleStyle.BOTTOM_STEP) }
+            PhoneActionChip("贴黑边", Modifier.weight(1f)) { Prefs.subBottomPct = SubtitleStyle.DEFAULT_BOTTOM_PCT }
+            PhoneActionChip("上移 +1%", Modifier.weight(1f)) { Prefs.subBottomPct = SubtitleStyle.clampBottomPct(Prefs.subBottomPct + SubtitleStyle.BOTTOM_STEP) }
+        }
+        Tx("字号（${SubtitleStyle.formatSize(Prefs.subSizePct)}）", 13.sp, Palette.T3, FontWeight.SemiBold, modifier = Modifier.padding(start = 20.dp, top = 14.dp, bottom = 6.dp))
+        Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            PhoneActionChip("缩小", Modifier.weight(1f)) { Prefs.subSizePct = SubtitleStyle.clampSizePct(Prefs.subSizePct - SubtitleStyle.SIZE_STEP) }
+            PhoneActionChip("标准", Modifier.weight(1f)) { Prefs.subSizePct = SubtitleStyle.DEFAULT_SIZE_PCT }
+            PhoneActionChip("放大", Modifier.weight(1f)) { Prefs.subSizePct = SubtitleStyle.clampSizePct(Prefs.subSizePct + SubtitleStyle.SIZE_STEP) }
+        }
         Tx("外观", 13.sp, Palette.T3, FontWeight.SemiBold, modifier = Modifier.padding(start = 20.dp, top = 14.dp, bottom = 6.dp))
         PhoneChoiceRow(SubtitleStyle.STYLES, Prefs.subStyle) { Prefs.subStyle = it }
-        Tx("位置", 13.sp, Palette.T3, FontWeight.SemiBold, modifier = Modifier.padding(start = 20.dp, top = 14.dp, bottom = 6.dp))
-        PhoneChoiceRow(SubtitleStyle.BOTTOMS.map { it.first }, Prefs.subBottom) { Prefs.subBottom = it }
-        Tx("时间轴同步（${SubtitleOffset.format(ps.subtitleOffsetMs)}）", 13.sp, Palette.T3, FontWeight.SemiBold, modifier = Modifier.padding(start = 20.dp, top = 14.dp, bottom = 6.dp))
+        SoundRow("保留字幕原样式（ASS）", "保留双语颜色与特效排版", Prefs.subEmbeddedStyle) { Prefs.subEmbeddedStyle = it }
+        Tx("时间轴同步（本剧记住 · ${SubtitleOffset.format(ps.subtitleOffsetMs)}）", 13.sp, Palette.T3, FontWeight.SemiBold, modifier = Modifier.padding(start = 20.dp, top = 10.dp, bottom = 6.dp))
         Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             PhoneActionChip("-0.5s", Modifier.weight(1f)) { ps.shiftSubtitleOffset(-SubtitleOffset.STEP_MS) }
             PhoneActionChip("归零", Modifier.weight(1f)) { ps.setSubtitleOffset(0L); nav.toast("字幕偏移已归零") }
@@ -666,7 +775,16 @@ private fun SubtitlePanel(ps: PlaySession) {
     }
 }
 
-/** 播放设置面板：倍速 / 音轨 / 声音 / 画面比例 / 片头片尾跳过 / 外部播放器 */
+private fun queryDocumentName(ctx: android.content.Context, uri: android.net.Uri): String? {
+    runCatching {
+        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) return c.getString(0)
+        }
+    }
+    return uri.lastPathSegment?.substringAfterLast('/')
+}
+
+/** 播放设置面板：倍速（按剧记忆）/ 单剧画面比例 / 软硬解 / 音轨 / 声音与直通 / 片头片尾微调 / 外部播放器 */
 @Composable
 private fun SpeedPanel(ps: PlaySession) {
     val nav = LocalNav.current
@@ -676,19 +794,36 @@ private fun SpeedPanel(ps: PlaySession) {
     val durSec = (ps.durMs / 1000L).toInt()
     val remSec = (durSec - curSec).coerceAtLeast(0)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
-        PanelTitle("倍速", "当前 ${fmtSpeed(ps.speed)}x · 长按画面可临时 2×")
-        Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            SPEEDS.forEach { s ->
-                val on = s == ps.speed
-                Box(
-                    Modifier.weight(1f).height(38.dp).clip(RoundedCornerShape(8.dp)).background(if (on) Palette.T1 else Color.White.copy(alpha = 0.08f))
-                        .clickable { ps.setRate(s) },
-                    contentAlignment = Alignment.Center,
-                ) { Tx("${fmtSpeed(s)}x", 12.5.sp, if (on) PC.Bg else Palette.T1, FontWeight.SemiBold) }
+        PanelTitle("倍速（本片记住）", "当前 ${PlaybackSpeeds.format(ps.speed)} · 长按画面可临时 2×")
+        PlaybackSpeeds.ALL.chunked(5).forEachIndexed { rowIdx, row ->
+            Row(Modifier.padding(start = 16.dp, end = 16.dp, top = if (rowIdx == 0) 0.dp else 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                row.forEach { s ->
+                    val on = abs(s - ps.speed) < 0.01f
+                    Box(
+                        Modifier.weight(1f).height(34.dp).clip(RoundedCornerShape(8.dp)).background(if (on) Palette.T1 else Color.White.copy(alpha = 0.08f))
+                            .clickable { ps.setRate(s) },
+                        contentAlignment = Alignment.Center,
+                    ) { Tx(PlaybackSpeeds.format(s), 12.sp, if (on) PC.Bg else Palette.T1, FontWeight.SemiBold) }
+                }
             }
         }
-        Tx("画面比例", 15.sp, weight = FontWeight.Bold, modifier = Modifier.padding(start = 20.dp, top = 18.dp, bottom = 8.dp))
-        PhoneChoiceRow(AspectMode.entries.map { it.label }, Prefs.aspectMode) { Prefs.aspectMode = it }
+        Tx("画面比例（本片记住）", 15.sp, weight = FontWeight.Bold, modifier = Modifier.padding(start = 20.dp, top = 18.dp, bottom = 8.dp))
+        PhoneChoiceRow(AspectMode.entries.map { it.label }, ps.aspectMode.ordinal) { ps.updateAspectMode(AspectMode.of(it)) }
+        if (ps.aspectMode.ordinal != Prefs.aspectMode) {
+            Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp)) {
+                PhoneActionChip("将「${ps.aspectMode.label}」设为新片默认", Modifier.fillMaxWidth()) {
+                    ps.saveAspectAsDefault(); nav.toast("已设为默认画面比例")
+                }
+            }
+        }
+        Tx("视频解码", 15.sp, weight = FontWeight.Bold, modifier = Modifier.padding(start = 20.dp, top = 18.dp, bottom = 8.dp))
+        PhoneChoiceRow(DecodeMode.entries.map { it.label }, Prefs.decodeMode) {
+            if (it != Prefs.decodeMode) {
+                Prefs.decodeMode = it
+                ps.recreatePlayerForSettings()
+                nav.toast("已切换为${DecodeMode.of(it).label}")
+            }
+        }
         if (ps.audioTracks.size > 1) {
             Tx("音轨", 15.sp, weight = FontWeight.Bold, modifier = Modifier.padding(start = 20.dp, top = 18.dp, bottom = 4.dp))
             ps.audioTracks.forEach { tr ->
@@ -697,10 +832,12 @@ private fun SpeedPanel(ps: PlaySession) {
         }
         if (ps.t.isEpisodic) {
             Tx("跳过片头 · ${SkipLogic.formatSec(skip.introSec)}", 15.sp, weight = FontWeight.Bold, modifier = Modifier.padding(start = 20.dp, top = 18.dp, bottom = 8.dp))
-            PhoneChoiceRow(SkipLogic.INTRO_PRESETS.map { SkipLogic.formatSec(it) }, SkipLogic.INTRO_PRESETS.indexOf(skip.introSec)) {
-                ps.setSkipIntro(SkipLogic.INTRO_PRESETS[it])
+            Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PhoneActionChip("−5s", Modifier.weight(1f)) { ps.setSkipIntro(SkipLogic.adjust(skip.introSec, -SkipLogic.STEP_SEC)) }
+                PhoneActionChip("关闭", Modifier.weight(1f)) { ps.setSkipIntro(0) }
+                PhoneActionChip("+5s", Modifier.weight(1f)) { ps.setSkipIntro(SkipLogic.adjust(skip.introSec, SkipLogic.STEP_SEC)) }
             }
-            if (curSec in 5..600) {
+            if (curSec in 5..SkipLogic.MAX_SEC) {
                 Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp)) {
                     PhoneActionChip("将当前位置（${fmtTime(curSec)}）设为片头", Modifier.fillMaxWidth()) {
                         ps.setSkipIntro(curSec); nav.toast("已将 ${fmtTime(curSec)} 设为本剧片头")
@@ -708,10 +845,12 @@ private fun SpeedPanel(ps: PlaySession) {
                 }
             }
             Tx("跳过片尾 · ${SkipLogic.formatSec(skip.outroSec)}", 15.sp, weight = FontWeight.Bold, modifier = Modifier.padding(start = 20.dp, top = 16.dp, bottom = 8.dp))
-            PhoneChoiceRow(SkipLogic.OUTRO_PRESETS.map { SkipLogic.formatSec(it) }, SkipLogic.OUTRO_PRESETS.indexOf(skip.outroSec)) {
-                ps.setSkipOutro(SkipLogic.OUTRO_PRESETS[it])
+            Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PhoneActionChip("−5s", Modifier.weight(1f)) { ps.setSkipOutro(SkipLogic.adjust(skip.outroSec, -SkipLogic.STEP_SEC)) }
+                PhoneActionChip("关闭", Modifier.weight(1f)) { ps.setSkipOutro(0) }
+                PhoneActionChip("+5s", Modifier.weight(1f)) { ps.setSkipOutro(SkipLogic.adjust(skip.outroSec, SkipLogic.STEP_SEC)) }
             }
-            if (durSec > 0 && remSec in 5..600) {
+            if (durSec > 0 && remSec in 5..SkipLogic.MAX_SEC) {
                 Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp)) {
                     PhoneActionChip("将当前剩余（${fmtTime(remSec)}）设为片尾", Modifier.fillMaxWidth()) {
                         ps.setSkipOutro(remSec); nav.toast("已将剩余 ${fmtTime(remSec)} 设为本剧片尾")
@@ -723,6 +862,10 @@ private fun SpeedPanel(ps: PlaySession) {
         SoundRow("夜间音量", "压缩响度差：爆炸声不炸，对白不小", PlayerPrefs.nightVolume) { PlayerPrefs.nightVolume = it }
         SoundRow("线路间音量统一", "换线路、换集时音量保持一致", PlayerPrefs.levelLines) { PlayerPrefs.levelLines = it }
         SoundRow("对白增强", "人声频段略微提亮", PlayerPrefs.dialogBoost) { PlayerPrefs.dialogBoost = it }
+        SoundRow("音频源码直通（跳过 DSP）", "外接回音壁/功放时开启，原地重载播放", PlayerPrefs.audioPassthrough) {
+            PlayerPrefs.audioPassthrough = it
+            ps.recreatePlayerForSettings()
+        }
         if (ps.currentPlayUrl != null) {
             Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp)) {
                 PhoneActionChip("用外部播放器打开（MX / VLC / Kodi）", Modifier.fillMaxWidth()) {

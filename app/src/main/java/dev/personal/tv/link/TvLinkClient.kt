@@ -540,6 +540,29 @@ object TvLinkClient {
         return runCatching { authedPost<SourcesResponse>(tv, "/api/v1/sources/remove", RemoveSourceRequest(url)) }
     }
 
+    suspend fun pushSubtitle(
+        name: String,
+        format: String = "",
+        url: String? = null,
+        content: String? = null,
+    ): Result<String> {
+        val tv = activeTv ?: return Result.failure(IllegalStateException("还没有配对电视"))
+        val req = PushSubtitleRequest(name = name, format = format, url = url, content = content)
+        return runCatching {
+            val res = try {
+                authedPost<ApiResult>(tv, "/api/v1/subtitle", req, useLong = true)
+            } catch (e: java.io.IOException) {
+                val refreshed = rediscoverTv(tv) ?: throw e
+                authedPost<ApiResult>(refreshed, "/api/v1/subtitle", req, useLong = true)
+            }
+            if (!res.ok) error(res.error ?: "推送字幕失败")
+            withContext(Dispatchers.Main) { online = true }
+            res.message ?: "已推送字幕到电视"
+        }.onFailure { e ->
+            if (e is java.io.IOException) withContext(Dispatchers.Main) { online = false }
+        }
+    }
+
     private suspend inline fun <reified T> authedGet(tv: PairedTv, path: String): T = withContext(linkDispatcher) {
         val req = Request.Builder()
             .url(tv.baseUrl + path)

@@ -315,4 +315,42 @@ class TvLinkTest {
         assertEquals(ab.positionSec, ba.positionSec)
         assertEquals(ab.ep, ba.ep)
     }
+
+    @Test fun routerSubtitlePushRequiresAuthValidatesPayloadAndDelegates() {
+        val pushed = ArrayList<PushSubtitleRequest>()
+        val host = object : LinkHost {
+            override fun deviceInfo() = DeviceInfo(deviceId = "tv1", name = "客厅电视", version = "0.9.21", mode = "tv")
+            override fun currentPairCode() = "123456"
+            override fun currentAuthToken() = "tok-sub-1234567890"
+            override fun status() = TvStatus(route = "player")
+            override fun cast(req: CastRequest) = ApiResult(true)
+            override fun control(req: ControlRequest) = ApiResult(true)
+            override fun sync(payload: SyncPayload) = SyncPayload()
+            override fun listSources() = SourcesResponse()
+            override fun addSource(req: AddSourceRequest) = SourcesResponse()
+            override fun selectSource(url: String) = SourcesResponse()
+            override fun removeSource(url: String) = SourcesResponse()
+            override fun pushSubtitle(req: PushSubtitleRequest): ApiResult {
+                pushed += req
+                return ApiResult(true, "已加载")
+            }
+        }
+        val router = LinkRouter(host, gson)
+        val auth = mapOf("Authorization" to "Bearer tok-sub-1234567890")
+
+        // 未鉴权 401
+        val unauth = router.handle("POST", "/api/v1/subtitle", emptyMap(), """{"name":"a.srt","content":"1\n00:00:01,000 --> 00:00:02,000\nHi"}""")
+        assertEquals(401, unauth.status)
+
+        // 空内容 400
+        val empty = router.handle("POST", "/api/v1/subtitle", auth, """{"name":"a.srt"}""")
+        assertEquals(400, empty.status)
+
+        // 正常推送 200
+        val ok = router.handle("POST", "/api/v1/subtitle", auth, """{"name":"movie.srt","format":"srt","content":"1\n00:00:01,000 --> 00:00:02,000\n你好"}""")
+        assertEquals(200, ok.status)
+        assertEquals(1, pushed.size)
+        assertEquals("movie.srt", pushed[0].name)
+        assertTrue(pushed[0].content!!.contains("你好"))
+    }
 }

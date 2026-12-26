@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.media3.common.C
+import androidx.media3.common.ColorInfo
 import androidx.media3.common.Format
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
@@ -46,17 +47,73 @@ enum class AspectMode(val label: String) {
     }
 }
 
-/** 极简字幕样式预设：字号 4 档、外观 3 档、底边距 3 档（全局持久化，TV 4K 与手机均按视口比例自适应） */
+/** 视频解码策略 */
+enum class DecodeMode(val label: String) {
+    AUTO("硬解优先"),
+    SOFTWARE("优先软解");
+
+    companion object {
+        fun of(index: Int): DecodeMode = entries.getOrElse(index) { AUTO }
+    }
+}
+
+/** TV 与手机共用的完整倍速梯度（0.5× ~ 3.0×） */
+object PlaybackSpeeds {
+    val ALL = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f)
+
+    fun indexOf(speed: Float): Int =
+        ALL.indices.minByOrNull { kotlin.math.abs(ALL[it] - speed) } ?: 2
+
+    fun step(speed: Float, delta: Int): Float {
+        val idx = (indexOf(speed) + delta).coerceIn(0, ALL.lastIndex)
+        return ALL[idx]
+    }
+
+    fun format(speed: Float): String =
+        "${String.format(Locale.US, "%.2f", speed).trimEnd('0').trimEnd('.')}×"
+}
+
+/**
+ * 全屏独立字幕样式与定位工具：
+ * - 字号连续步进（30..100 对应视口高度 3.0%..10.0%，默认 54）；
+ * - 底边距连续步进（0..35 对应整屏高度 0%..35%，默认 2% 刚好落在 2.35:1 电影底部黑边里）；
+ * - 支持「跟随字幕原样式」（保留 ASS 特效与双语颜色）或「统一描边/半透黑底/黄字描边」。
+ */
 object SubtitleStyle {
-    val SIZES = listOf("小" to 0.042f, "标准" to 0.053f, "大" to 0.066f, "特大" to 0.080f)
+    const val MIN_SIZE_PCT = 30
+    const val MAX_SIZE_PCT = 100
+    const val DEFAULT_SIZE_PCT = 54
+    const val SIZE_STEP = 2
+
+    const val MIN_BOTTOM_PCT = 0
+    const val MAX_BOTTOM_PCT = 35
+    const val DEFAULT_BOTTOM_PCT = 2
+    const val BOTTOM_STEP = 1
+
     val STYLES = listOf("无底描边", "半透黑底", "黄字描边")
-    val BOTTOMS = listOf("偏低" to 0.04f, "标准" to 0.08f, "偏高" to 0.14f)
+
+    fun clampSizePct(v: Int): Int = v.coerceIn(MIN_SIZE_PCT, MAX_SIZE_PCT)
+    fun clampBottomPct(v: Int): Int = v.coerceIn(MIN_BOTTOM_PCT, MAX_BOTTOM_PCT)
+    fun sizeFraction(sizePct: Int): Float = clampSizePct(sizePct) / 1000f
+    fun bottomFraction(bottomPct: Int): Float = clampBottomPct(bottomPct) / 100f
+
+    fun formatSize(sizePct: Int): String = "${clampSizePct(sizePct)}"
+    fun formatBottom(bottomPct: Int): String {
+        val p = clampBottomPct(bottomPct)
+        return if (p <= 3) "${p}%（黑边）" else "${p}%"
+    }
 
     @OptIn(UnstableApi::class)
-    fun apply(view: SubtitleView?, sizeIdx: Int, styleIdx: Int, bottomIdx: Int) {
+    fun apply(
+        view: SubtitleView?,
+        sizePct: Int,
+        styleIdx: Int,
+        bottomPct: Int,
+        embeddedStyle: Boolean = false,
+    ) {
         view ?: return
-        val frac = SIZES.getOrElse(sizeIdx) { SIZES[1] }.second
-        val bottom = BOTTOMS.getOrElse(bottomIdx) { BOTTOMS[1] }.second
+        val frac = sizeFraction(sizePct)
+        val bottom = bottomFraction(bottomPct)
         val caption = when (styleIdx) {
             1 -> CaptionStyleCompat(
                 AndroidColor.WHITE,
@@ -83,16 +140,49 @@ object SubtitleStyle {
                 null,
             )
         }
-        view.setApplyEmbeddedStyles(false)
-        view.setApplyEmbeddedFontSizes(false)
+        view.setApplyEmbeddedStyles(embeddedStyle)
+        view.setApplyEmbeddedFontSizes(embeddedStyle)
         view.setFractionalTextSize(frac)
         view.setBottomPaddingFraction(bottom)
         view.setStyle(caption)
     }
 
     @OptIn(UnstableApi::class)
-    fun applyTo(playerView: PlayerView, sizeIdx: Int, styleIdx: Int, bottomIdx: Int) {
-        apply(playerView.subtitleView, sizeIdx, styleIdx, bottomIdx)
+    fun hideEmbeddedSubtitle(playerView: PlayerView) {
+        playerView.subtitleView?.let { sv ->
+            sv.setCues(emptyList())
+            sv.visibility = android.view.View.GONE
+        }
+    }
+}
+
+/** 播放控制栏顶部的实时媒体信息快照（分辨率 / 编码 / HDR / 音轨 / 软硬解 / 实时网速） */
+data class MediaStats(
+    val width: Int = 0,
+    val height: Int = 0,
+    val videoCodec: String = "",
+    val hdr: String = "",
+    val fps: Float = 0f,
+    val audioCodec: String = "",
+    val audioChannels: String = "",
+    val decoderName: String = "",
+    val softwareDecode: Boolean? = null,
+) {
+    fun summary(rateBytesPerSec: Long = 0L): String {
+        val parts = ArrayList<String>(6)
+        if (width > 0 && height > 0) parts += "${width}×${height}"
+        if (videoCodec.isNotEmpty()) parts += videoCodec
+        if (hdr.isNotEmpty()) parts += hdr
+        if (fps >= 23.5f) {
+            val rounded = kotlin.math.round(fps * 10f) / 10f
+            val fpsText = if (rounded % 1f == 0f) "${rounded.toInt()}fps" else "${rounded}fps"
+            parts += fpsText
+        }
+        val audio = listOf(audioCodec, audioChannels).filter { it.isNotEmpty() }.joinToString(" ")
+        if (audio.isNotEmpty()) parts += audio
+        softwareDecode?.let { parts += if (it) "软解" else "硬解" }
+        if (rateBytesPerSec > 0L) parts += "${MediaCache.formatBytes(rateBytesPerSec)}/s"
+        return parts.joinToString(" · ")
     }
 }
 
@@ -191,6 +281,53 @@ object TrackHelper {
         else -> if (ch > 0) "${ch}声道" else ""
     }
 
+    fun videoCodecLabel(mime: String?): String = when (mime?.lowercase(Locale.US)) {
+        "video/hevc" -> "HEVC"
+        "video/avc" -> "H.264"
+        "video/av01" -> "AV1"
+        "video/x-vnd.on2.vp9" -> "VP9"
+        "video/dolby-vision" -> "Dolby Vision"
+        "video/mpeg2" -> "MPEG2"
+        else -> mime?.substringAfter('/')?.uppercase(Locale.US).orEmpty()
+    }
+
+    fun hdrLabel(mime: String?, colorInfo: ColorInfo?): String {
+        if (mime.equals("video/dolby-vision", ignoreCase = true)) return "DV"
+        val ct = colorInfo?.colorTransfer ?: return ""
+        return when (ct) {
+            C.COLOR_TRANSFER_ST2084 -> "HDR10"
+            C.COLOR_TRANSFER_HLG -> "HLG"
+            else -> ""
+        }
+    }
+
+    /** 根据 MediaCodec 解码器名判断是否软解 */
+    fun isSoftwareDecoderName(name: String?): Boolean {
+        val n = name?.lowercase(Locale.US).orEmpty()
+        return n.startsWith("c2.android.") || n.startsWith("omx.google.") || n.contains(".sw.") || n.contains("ffmpeg")
+    }
+
+    fun extractMediaStats(
+        videoFormat: Format?,
+        audioFormat: Format?,
+        decoderName: String? = null,
+        softwareDecode: Boolean? = null,
+    ): MediaStats? {
+        if (videoFormat == null && audioFormat == null) return null
+        val sw = softwareDecode ?: decoderName?.takeIf { it.isNotBlank() }?.let(::isSoftwareDecoderName)
+        return MediaStats(
+            width = videoFormat?.width?.takeIf { it > 0 } ?: 0,
+            height = videoFormat?.height?.takeIf { it > 0 } ?: 0,
+            videoCodec = videoCodecLabel(videoFormat?.sampleMimeType),
+            hdr = hdrLabel(videoFormat?.sampleMimeType, videoFormat?.colorInfo),
+            fps = videoFormat?.frameRate?.takeIf { it > 0f } ?: 0f,
+            audioCodec = audioCodecLabel(audioFormat?.sampleMimeType),
+            audioChannels = channelLabel(audioFormat?.channelCount ?: 0),
+            decoderName = decoderName.orEmpty(),
+            softwareDecode = sw,
+        )
+    }
+
     fun subtitleFormatLabel(mime: String?): String = when (mime?.lowercase(Locale.US)) {
         "application/x-subrip" -> "SRT"
         "text/x-ssa" -> "ASS"
@@ -279,8 +416,12 @@ object TrackHelper {
 
 /** 片头 / 片尾自动跳过判定与防鬼畜循环保护（纯 Kotlin，独立单测） */
 object SkipLogic {
+    const val STEP_SEC = 5
+    const val MAX_SEC = 600
     val INTRO_PRESETS = listOf(0, 60, 90, 120)
     val OUTRO_PRESETS = listOf(0, 90, 120, 150)
+
+    fun adjust(sec: Int, delta: Int): Int = (sec + delta).coerceIn(0, MAX_SEC)
 
     /** 只有当总片长明显长于片头时长（至少多 30s）、当前还在片头区且本集未处理过时才自动跳过 */
     fun shouldSkipIntro(posMs: Long, durMs: Long, introSec: Int, handled: Boolean): Boolean {

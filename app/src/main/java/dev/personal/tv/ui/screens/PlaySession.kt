@@ -15,12 +15,19 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import dev.personal.tv.media.AspectMode
+import dev.personal.tv.media.DecodeMode
 import dev.personal.tv.media.ExternalPlayer
+import dev.personal.tv.media.MediaStats
 import dev.personal.tv.media.SkipLogic
 import dev.personal.tv.media.SubtitleOffset
 import dev.personal.tv.media.TrackChoice
 import dev.personal.tv.media.TrackHelper
+import dev.personal.tv.source.SubtitleTrack
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
@@ -94,14 +101,43 @@ class PlaySession(
     private val selector = MediaCodecSelector { mime, secure, tunnel ->
         val all = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunnel)
         val skip = failedDecoder
-        if (skip == null) all else all.filterNot { it.name == skip }.ifEmpty { all }
+        val filtered = if (skip == null) all else all.filterNot { it.name == skip }.ifEmpty { all }
+        if (DecodeMode.of(Prefs.decodeMode) == DecodeMode.SOFTWARE && mime.startsWith("video/")) {
+            val (sw, hw) = filtered.partition { it.softwareOnly || TrackHelper.isSoftwareDecoderName(it.name) }
+            if (sw.isNotEmpty()) sw + hw else filtered
+        } else {
+            filtered
+        }
     }
-    /** 字幕时间轴偏移（毫秒，正=延迟，负=提前），切集自动归零 */
-    @Volatile private var subOffsetRawMs: Long = 0L
-    var subtitleOffsetMs by mutableLongStateOf(0L)
+    private val initialPref = Store.playPrefOf(t.id)
+
+    /** 字幕时间轴偏移（毫秒，正=延迟，负=提前），按剧记忆，同剧切集自动延续 */
+    @Volatile private var subOffsetRawMs: Long = initialPref.subOffsetMs
+    var subtitleOffsetMs by mutableLongStateOf(initialPref.subOffsetMs)
         private set
 
-    val player: ExoPlayer = ExoPlayer.Builder(ctx, AudioFx.renderers(ctx, selector) { subOffsetRawMs })
+    /** 本片画面比例（按剧记忆，未单独设过则沿用全局默认 Prefs.aspectMode） */
+    var aspectMode by mutableStateOf(AspectMode.of(initialPref.aspectMode ?: Prefs.aspectMode))
+        private set
+
+    /** 全屏独立 SubtitleView 消费的实时字幕条目（脱离 PlayerView 画框，可落入宽银幕黑边） */
+    var cues by mutableStateOf<List<Cue>>(emptyList())
+        private set
+
+    /** 播放控制栏顶部实时媒体信息（分辨率 / 编码 / HDR / 音轨 / 软硬解） */
+    var mediaStats by mutableStateOf<MediaStats?>(null)
+        private set
+    private var activeVideoDecoderName: String? = null
+    private var activeVideoIsSoftware: Boolean? = null
+
+    /** 当前正在运行的 ExoPlayer（切换解码策略或音频源码直通时会先释放旧实例再原地重建） */
+    var player by mutableStateOf(buildExoPlayer())
+        private set
+
+    private fun buildExoPlayer(): ExoPlayer = ExoPlayer.Builder(
+        ctx,
+        AudioFx.renderers(ctx, selector, subtitleOffsetMs = { subOffsetRawMs }, audioPassthrough = AudioFx.passthrough),
+    )
         .setLoadControl(MediaCache.loadControl())
         .setSeekParameters(MediaCache.seekParameters)
         .setAudioAttributes(MediaCache.audioAttributes, true)
@@ -110,6 +146,7 @@ class PlaySession(
             trackSelectionParameters = trackSelectionParameters.buildUpon()
                 .setPreferredTextLanguages(*TrackHelper.PREFERRED_TEXT_LANGS)
                 .build()
+            attachPlayerListeners(this)
         }
 
     /** 当前媒体检测到的字幕轨与音轨列表（由 onTracksChanged 实时刷新） */
@@ -120,6 +157,12 @@ class PlaySession(
     var audioTracks by mutableStateOf<List<TrackChoice>>(emptyList())
         private set
     private var currentExternalSubLabels: Set<String> = emptySet()
+    /** 用户在线搜索或手机推送的动态外挂字幕（随当前集生效） */
+    private val userAddedSubs = ArrayList<SubtitleTrack>()
+    private var pendingSelectSubLabel: String? = null
+    /** 最近一次起播的流信息 / 本地下载项，用于动态挂载外挂字幕与软硬解/直通热重建 */
+    private var lastPlayInfo: PlayInfo? = null
+    private var lastLocalPair: Pair<Downloads.Meta, Download>? = null
 
     /** 最近一次解析出的播放地址与请求头（供外部播放器逃生舱使用） */
     var currentPlayUrl by mutableStateOf<String?>(null)
@@ -161,7 +204,7 @@ class PlaySession(
         private set
     var durMs by mutableLongStateOf(0L)
         private set
-    var speed by mutableFloatStateOf(1f)
+    var speed by mutableFloatStateOf(initialPref.speed ?: 1f)
         private set
     /** 换线时给界面的提示 */
     var notice by mutableStateOf<String?>(null)
@@ -264,27 +307,79 @@ class PlaySession(
     /** 当前线路的集数（没线路时按豆瓣） */
     val episodeCount get() = line?.episodes?.size ?: maxOf(t.airedEps, 1)
 
-    init {
-        player.addListener(object : Player.Listener {
-            override fun onRenderedFirstFrame() { rendered = true }
+    private fun attachPlayerListeners(p: ExoPlayer) {
+        p.addAnalyticsListener(object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                if (p !== player) return
+                activeVideoDecoderName = decoderName
+                activeVideoIsSoftware = TrackHelper.isSoftwareDecoderName(decoderName)
+                refreshMediaStats(p)
+            }
+
+            override fun onVideoInputFormatChanged(
+                eventTime: AnalyticsListener.EventTime,
+                format: androidx.media3.common.Format,
+                decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?,
+            ) {
+                if (p !== player) return
+                refreshMediaStats(p)
+            }
+
+            override fun onAudioInputFormatChanged(
+                eventTime: AnalyticsListener.EventTime,
+                format: androidx.media3.common.Format,
+                decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?,
+            ) {
+                if (p !== player) return
+                refreshMediaStats(p)
+            }
+        })
+        p.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                if (p !== player) return
+                rendered = true
+                refreshMediaStats(p)
+            }
+            override fun onCues(cueGroup: CueGroup) {
+                if (p !== player) return
+                cues = cueGroup.cues
+            }
             override fun onTracksChanged(tracks: Tracks) {
+                if (p !== player) return
                 refreshTracks(tracks)
+                refreshMediaStats(p)
+                val wantLabel = pendingSelectSubLabel
+                if (wantLabel != null) {
+                    val hit = subtitleTracks.lastOrNull { it.label == wantLabel }
+                    if (hit != null) {
+                        pendingSelectSubLabel = null
+                        selectSubtitle(hit)
+                    }
+                }
             }
             override fun onPlaybackStateChanged(s: Int) {
+                if (p !== player) return
                 state = s
                 when (s) {
                     Player.STATE_READY -> { ready?.complete(true); bufferingSince = 0; if (status == "缓冲中…") status = null }
-                    Player.STATE_BUFFERING -> { if (bufferingSince == 0L && player.playWhenReady) bufferingSince = System.currentTimeMillis() }
+                    Player.STATE_BUFFERING -> { if (bufferingSince == 0L && p.playWhenReady) bufferingSince = System.currentTimeMillis() }
                     Player.STATE_ENDED -> onEnded()
                 }
             }
-            override fun onPlayWhenReadyChanged(p: Boolean, reason: Int) {
-                playing = p
-                pausedAt = if (p) 0 else System.currentTimeMillis()
+            override fun onPlayWhenReadyChanged(pw: Boolean, reason: Int) {
+                if (p !== player) return
+                playing = pw
+                pausedAt = if (pw) 0 else System.currentTimeMillis()
                 // 暂停时不算卡住；接着播还在缓冲的，从现在重新计时
-                bufferingSince = if (p && player.playbackState == Player.STATE_BUFFERING) System.currentTimeMillis() else 0
+                bufferingSince = if (pw && p.playbackState == Player.STATE_BUFFERING) System.currentTimeMillis() else 0
             }
             override fun onPlayerError(e: PlaybackException) {
+                if (p !== player) return
                 Log.w(TAG, "error ${line?.key}", e)
                 // Media3 自带的 fallback 只处理初始化失败。解码第一批帧时失败也可以同源换解码器。
                 val decoder = generateSequence<Throwable>(e) { it.cause }.filterIsInstance<MediaCodecVideoDecoderException>()
@@ -294,7 +389,7 @@ class PlaySession(
                         .any { it.name != decoder.name } }.getOrDefault(false)) {
                     failedDecoder = decoder.name
                     Log.i(TAG, "同源重试：跳过解码器 ${decoder.name}")
-                    player.prepare()
+                    p.prepare()
                     return
                 }
                 val r = ready
@@ -306,7 +401,7 @@ class PlaySession(
                     return
                 }
                 // 断网不是线路的错：别把好线路一条条记成失败，等网络好了按 OK 重试
-                if (!Lines.online(ctx)) { player.stop(); status = null; fail = "网络断了。网络好了按 OK 重试"; return }
+                if (!Lines.online(ctx)) { p.stop(); status = null; fail = "网络断了。网络好了按 OK 重试"; return }
                 // 播到一半遇到瞬断或 30 分钟签名过期（403/410）：先在原线路自愈一次，避免直接丢掉好线路切到差源
                 val curLine = line
                 val nowMs = System.currentTimeMillis()
@@ -330,9 +425,9 @@ class PlaySession(
                             lastSameLineRetryAt = nowMs
                             val pos = here()
                             Log.i(TAG, "同线路瞬断重试 ${curLine.key} (${e.errorCodeName}) @ ${pos / 1000}s")
-                            player.seekTo(pos)
-                            player.prepare()
-                            player.playWhenReady = !hidden
+                            p.seekTo(pos)
+                            p.prepare()
+                            p.playWhenReady = !hidden
                             return
                         }
                         RecoveryAction.FAILOVER -> {}
@@ -341,6 +436,9 @@ class PlaySession(
                 failover("播放出错（${e.errorCodeName}）")
             }
         })
+    }
+
+    init {
         current = java.lang.ref.WeakReference(this)
         val prev = Store.progress[t.id]
         // 进度只对「同一集」有效：不是同一集（换了集、换了线路里的位置）一律从头，不拿别的集的位置
@@ -432,8 +530,15 @@ class PlaySession(
         outroHandled = false
         subtitleTracks = emptyList()
         audioTracks = emptyList()
+        cues = emptyList()
+        mediaStats = null
+        activeVideoDecoderName = null
+        activeVideoIsSoftware = null
         currentExternalSubLabels = emptySet()
-        setSubtitleOffset(0L)
+        userAddedSubs.clear()
+        pendingSelectSubLabel = null
+        lastPlayInfo = null
+        lastLocalPair = null
         job = scope.launch { run(startMs, prefer, only, first) }
     }
 
@@ -652,7 +757,16 @@ class PlaySession(
         if (phase == Phase.PLAY) wantMs = posMs
     }
 
-    // ---------------- 字幕 / 音轨 / 片头片尾 / 外部播放器 ----------------
+    // ---------------- 字幕 / 音轨 / 画面比例 / 解码直通 / 片头片尾 / 外部播放器 ----------------
+
+    private fun refreshMediaStats(p: ExoPlayer = player) {
+        mediaStats = TrackHelper.extractMediaStats(
+            videoFormat = p.videoFormat,
+            audioFormat = p.audioFormat,
+            decoderName = activeVideoDecoderName,
+            softwareDecode = activeVideoIsSoftware,
+        )
+    }
 
     private fun refreshTracks(tracks: Tracks) {
         subtitleTracks = TrackHelper.extractSubtitleTracks(tracks, currentExternalSubLabels)
@@ -666,6 +780,7 @@ class PlaySession(
         if (choice == null) {
             builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             subtitleDisabled = true
+            cues = emptyList()
         } else {
             val group = player.currentTracks.groups.getOrNull(choice.groupIndex)?.mediaTrackGroup
             builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -686,6 +801,93 @@ class PlaySession(
         refreshTracks(player.currentTracks)
     }
 
+    fun updateAspectMode(mode: AspectMode) {
+        aspectMode = mode
+        Store.setPlayPref(t.id, aspectMode = mode.ordinal)
+    }
+
+    fun cycleAspectMode(): AspectMode {
+        val next = AspectMode.of((aspectMode.ordinal + 1) % AspectMode.entries.size)
+        updateAspectMode(next)
+        return next
+    }
+
+    fun saveAspectAsDefault() {
+        Prefs.aspectMode = aspectMode.ordinal
+        Store.setPlayPref(t.id, clearAspect = true)
+    }
+
+    /** 动态挂载在线搜索或手机推送的外挂字幕，无缝保留当前进度并自动选中该字幕轨 */
+    fun addExternalSubtitle(track: SubtitleTrack): Boolean {
+        if (released) return false
+        val info = lastPlayInfo
+        val localPair = lastLocalPair
+        if (info == null && localPair == null) return false
+        userAddedSubs.removeAll { it.url == track.url }
+        userAddedSubs += track
+        pendingSelectSubLabel = track.name
+        val curPos = here()
+        val shouldPlay = player.playWhenReady && !hidden
+        if (info != null) {
+            val (ds, item) = buildRemoteMediaItem(info)
+            player.setMediaSource(DefaultMediaSourceFactory(ds).createMediaSource(item), curPos)
+        } else if (localPair != null) {
+            val (m, d) = localPair
+            val ds = MediaCache.factory(m.headers, MediaCache.downloads, meter)
+            val baseItem = d.request.toMediaItem()
+            val subConfigs = buildSubtitleConfigurations(userAddedSubs)
+            currentExternalSubLabels = userAddedSubs.map { it.name }.toSet()
+            val item = baseItem.buildUpon().setSubtitleConfigurations(subConfigs).build()
+            player.setMediaSource(DefaultMediaSourceFactory(ds).createMediaSource(item), curPos)
+        }
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .build()
+        subtitleDisabled = false
+        player.setPlaybackSpeed(speed)
+        player.prepare()
+        player.playWhenReady = shouldPlay
+        return true
+    }
+
+    /**
+     * 切换软/硬解或音频源码直通后，先彻底释放旧 ExoPlayer（严格保证同一时间只有一个硬解码器），
+     * 再按新配置重建 ExoPlayer 并从当前播放位置原地恢复。
+     */
+    fun recreatePlayerForSettings() {
+        if (released) return
+        val curPos = here()
+        val shouldPlay = player.playWhenReady && !hidden
+        val info = lastPlayInfo
+        val localPair = lastLocalPair
+        val old = player
+        old.stop()
+        old.release()
+        failedDecoder = null
+        activeVideoDecoderName = null
+        activeVideoIsSoftware = null
+        cues = emptyList()
+        mediaStats = null
+        val fresh = buildExoPlayer()
+        player = fresh
+        if (info != null) {
+            val (ds, item) = buildRemoteMediaItem(info)
+            fresh.setMediaSource(DefaultMediaSourceFactory(ds).createMediaSource(item), curPos)
+            fresh.setPlaybackSpeed(speed)
+            fresh.prepare()
+            fresh.playWhenReady = shouldPlay
+        } else if (localPair != null) {
+            val (m, d) = localPair
+            val ds = MediaCache.factory(m.headers, MediaCache.downloads, meter)
+            val item = if (userAddedSubs.isEmpty()) d.request.toMediaItem()
+            else d.request.toMediaItem().buildUpon().setSubtitleConfigurations(buildSubtitleConfigurations(userAddedSubs)).build()
+            fresh.setMediaSource(DefaultMediaSourceFactory(ds).createMediaSource(item), curPos)
+            fresh.setPlaybackSpeed(speed)
+            fresh.prepare()
+            fresh.playWhenReady = shouldPlay
+        }
+    }
+
     fun shiftSubtitleOffset(deltaMs: Long) {
         setSubtitleOffset(SubtitleOffset.clamp(subtitleOffsetMs + deltaMs))
     }
@@ -696,6 +898,7 @@ class PlaySession(
         val movedBackward = clamped > subtitleOffsetMs // 延迟增大需要 TextRenderer 刷新已消费队列
         subOffsetRawMs = clamped
         subtitleOffsetMs = clamped
+        Store.setPlayPref(t.id, subOffsetMs = clamped)
         if (movedBackward && phase == Phase.PLAY && player.playbackState == Player.STATE_READY && durMs > 0) {
             player.seekTo(player.currentPosition)
         }
@@ -767,7 +970,12 @@ class PlaySession(
     fun setPlayWhenReady(play: Boolean) {
         if (play != player.playWhenReady) togglePlay()
     }
-    fun setRate(r: Float) { speed = r; player.setPlaybackSpeed(r) }
+    fun setRate(r: Float) {
+        val clamped = r.coerceIn(0.5f, 3f)
+        speed = clamped
+        player.setPlaybackSpeed(clamped)
+        Store.setPlayPref(t.id, speed = clamped)
+    }
 
     fun save() {
         if (skipSaveOnRelease) return
@@ -1119,19 +1327,8 @@ class PlaySession(
             }
         }
 
-    private suspend fun prepareStream(info: PlayInfo, startMs: Long): Boolean {
-        val fmt = info.format ?: withContext(Dispatchers.IO) { formatOf(info) }
-        info.format = fmt
-        curHeaders = info.headers
-        currentPlayUrl = info.url
-        currentPlayHeaders = info.headers
-        // 127.0.0.1 本地代理流（玩偶夸克原画 4K 多线程代理等）直接走内存缓冲直连，不落 SimpleCache 避免闪存写满/拖动异常
-        val ds = if (isLocalProxy(info.url)) {
-            MediaCache.upstream(info.headers, meter)
-        } else {
-            MediaCache.factory(info.headers, MediaCache.play, meter)
-        }
-        val subConfigs = info.subs.mapIndexed { idx, sub ->
+    private fun buildSubtitleConfigurations(subs: List<SubtitleTrack>): List<MediaItem.SubtitleConfiguration> =
+        subs.mapIndexed { idx, sub ->
             MediaItem.SubtitleConfiguration.Builder(android.net.Uri.parse(sub.url))
                 .setId("ext-sub:$idx")
                 .setMimeType(sub.mimeType())
@@ -1141,14 +1338,36 @@ class PlaySession(
                 }
                 .build()
         }
-        currentExternalSubLabels = info.subs.map { it.name }.toSet()
+
+    private fun buildRemoteMediaItem(info: PlayInfo): Pair<DataSource.Factory, MediaItem> {
+        val ds = if (isLocalProxy(info.url)) {
+            MediaCache.upstream(info.headers, meter)
+        } else {
+            MediaCache.factory(info.headers, MediaCache.play, meter)
+        }
+        val allSubs = info.subs + userAddedSubs
+        val subConfigs = buildSubtitleConfigurations(allSubs)
+        currentExternalSubLabels = allSubs.map { it.name }.toSet()
         val item = MediaItem.Builder().setUri(info.url).apply {
-            when (fmt) {
+            when (info.format) {
                 "dash" -> setMimeType(MimeTypes.APPLICATION_MPD)
                 "hls" -> setMimeType(MimeTypes.APPLICATION_M3U8)
             }
             if (subConfigs.isNotEmpty()) setSubtitleConfigurations(subConfigs)
         }.build()
+        return ds to item
+    }
+
+    private suspend fun prepareStream(info: PlayInfo, startMs: Long): Boolean {
+        val fmt = info.format ?: withContext(Dispatchers.IO) { formatOf(info) }
+        info.format = fmt
+        curHeaders = info.headers
+        currentPlayUrl = info.url
+        currentPlayHeaders = info.headers
+        lastPlayInfo = info
+        lastLocalPair = null
+        // 127.0.0.1 本地代理流（玩偶夸克原画 4K 多线程代理等）直接走内存缓冲直连，不落 SimpleCache 避免闪存写满/拖动异常
+        val (ds, item) = buildRemoteMediaItem(info)
         val r = CompletableDeferred<Boolean>()
         startupVideoError = false
         ready = r
@@ -1184,6 +1403,8 @@ class PlaySession(
         enter(Phase.BUFFER)
         player.stop()
         curHeaders = m.headers
+        lastPlayInfo = null
+        lastLocalPair = m to d
         val ds = MediaCache.factory(m.headers, MediaCache.downloads, meter)
         val r = CompletableDeferred<Boolean>()
         ready = r

@@ -20,6 +20,7 @@ interface LinkHost {
     fun addSource(req: AddSourceRequest): SourcesResponse
     fun selectSource(url: String): SourcesResponse
     fun removeSource(url: String): SourcesResponse
+    fun pushSubtitle(req: PushSubtitleRequest): ApiResult = ApiResult(false, error = "unsupported")
 }
 
 data class HttpReply(
@@ -114,6 +115,15 @@ class LinkRouter(
                     @Suppress("SENSELESS_COMPARISON")
                     if (req.url.isNullOrBlank()) return json(400, ApiResult(false, error = "missing_url"))
                     json(200, host.removeSource(req.url))
+                }
+                m == "POST" && path == "/api/v1/subtitle" -> {
+                    val req = parseBody<PushSubtitleRequest>(body) ?: return json(400, ApiResult(false, error = "invalid_json"))
+                    @Suppress("SENSELESS_COMPARISON")
+                    if (req.content.isNullOrBlank() && req.url.isNullOrBlank()) {
+                        return json(400, ApiResult(false, error = "missing_subtitle_payload"))
+                    }
+                    val res = host.pushSubtitle(req)
+                    json(if (res.ok) 200 else 400, res)
                 }
                 else -> json(404, ApiResult(false, error = "not_found"))
             }

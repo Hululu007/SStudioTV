@@ -119,6 +119,7 @@ Enforced **before** reading the body or running auth/JSON parsing to protect low
 
 | Route | Max `Content-Length` | Oversized Response |
 | --- | --- | --- |
+| `POST /api/v1/subtitle` | `4,194,304` bytes (`4 MiB`) | `413 Payload Too Large` + `Connection: close` |
 | `POST /api/v1/sync` | `2,097,152` bytes (`2 MiB`) | `413 Payload Too Large` + `Connection: close` |
 | All other `POST`/`PUT` routes | `65,536` bytes (`64 KiB`) | `413 Payload Too Large` + `Connection: close` |
 

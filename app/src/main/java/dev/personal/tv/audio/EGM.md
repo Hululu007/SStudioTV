@@ -8,9 +8,10 @@ Provides real-time PCM loudness processing (dialogue EQ, slow automatic gain con
   - `[AudioFx.kt:AudioFx.night]` — Compose-backed `Boolean` preference for night-mode compression (default `true`, key `"night"`).
   - `[AudioFx.kt:AudioFx.level]` — Compose-backed `Boolean` preference for loudness leveling AGC (default `true`, key `"level"`).
   - `[AudioFx.kt:AudioFx.dialog]` — Compose-backed `Boolean` preference for dialogue boost EQ (default `false`, key `"dialog"`).
+  - `[AudioFx.kt:AudioFx.passthrough]` — Compose-backed `Boolean` preference for audio passthrough (default `false`, key `"passthrough"`), bypassing PCM `Processor` so AVR/soundbars handle compressed tracks directly.
   - `[AudioFx.kt:AudioFx.agcDb]` — `@Volatile var agcDb: Double` (`internal set`) exposing the current AGC gain in dB for playback UI.
   - `[AudioFx.kt:AudioFx.init]` — `init(ctx: Context)` loads saved preferences from `"audio"` `SharedPreferences`.
-  - `[AudioFx.kt:AudioFx.renderers]` — Builds a `DefaultRenderersFactory` with decoder fallback enabled and a `DefaultAudioSink` wired with `[AudioFx.kt:AudioFx.Processor]`.
+  - `[AudioFx.kt:AudioFx.renderers]` — Builds a `DefaultRenderersFactory` with decoder fallback enabled and a `DefaultAudioSink` wired with `[AudioFx.kt:AudioFx.Processor]` when `!audioPassthrough`.
 - `[AudioFx.kt:AudioFx.Processor]` — Media3 `BaseAudioProcessor` bridging PCM buffers into `LoudnessDsp` (`onConfigure`, `onFlush`, `onReset`, `queueInput`).
 - `[LoudnessDsp.kt:LoudnessDsp]` — Pure-Kotlin in-place interleaved float PCM processor (`sampleRate: Int`, `channels: Int`):
   - `[LoudnessDsp.kt:LoudnessDsp.level]` / `[LoudnessDsp.kt:LoudnessDsp.night]` / `[LoudnessDsp.kt:LoudnessDsp.dialog]` — `@Volatile` per-stage runtime enable flags.

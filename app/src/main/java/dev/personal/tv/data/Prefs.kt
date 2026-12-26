@@ -46,11 +46,11 @@ object Prefs {
         get() = _tvLinkEnabled
         set(v) { _tvLinkEnabled = v; sp?.edit()?.putBoolean("tvLinkEnabled", v)?.apply() }
 
-    /** 字幕字号档位：0 小 / 1 标准 / 2 大 / 3 特大 */
-    private var _subSize by mutableIntStateOf(1)
-    var subSize: Int
-        get() = _subSize
-        set(v) { _subSize = v.coerceIn(0, 3); sp?.edit()?.putInt("subSize", _subSize)?.apply() }
+    /** 字幕字号（视口高度千分比，30..100 对应 3.0%..10.0%，默认 54 即 5.4%） */
+    private var _subSizePct by mutableIntStateOf(54)
+    var subSizePct: Int
+        get() = _subSizePct
+        set(v) { _subSizePct = v.coerceIn(30, 100); sp?.edit()?.putInt("subSizePct", _subSizePct)?.apply() }
 
     /** 字幕外观预设：0 无底描边 / 1 半透黑底 / 2 黄字描边 */
     private var _subStyle by mutableIntStateOf(0)
@@ -58,13 +58,25 @@ object Prefs {
         get() = _subStyle
         set(v) { _subStyle = v.coerceIn(0, 2); sp?.edit()?.putInt("subStyle", _subStyle)?.apply() }
 
-    /** 字幕底边距档位：0 偏低 / 1 标准 / 2 偏高 */
-    private var _subBottom by mutableIntStateOf(1)
-    var subBottom: Int
-        get() = _subBottom
-        set(v) { _subBottom = v.coerceIn(0, 2); sp?.edit()?.putInt("subBottom", _subBottom)?.apply() }
+    /** 字幕底边距（屏幕高度百分比 0..35%，默认 2% 贴合宽银幕底部黑边） */
+    private var _subBottomPct by mutableIntStateOf(2)
+    var subBottomPct: Int
+        get() = _subBottomPct
+        set(v) { _subBottomPct = v.coerceIn(0, 35); sp?.edit()?.putInt("subBottomPct", _subBottomPct)?.apply() }
 
-    /** 画面比例：0 自适应 / 1 填充 / 2 拉伸 / 3 16:9 / 4 4:3 */
+    /** 保留内嵌 / ASS 字幕原样式与特效（默认 false 使用清晰统一描边，开启后保留双语颜色与特效排版） */
+    private var _subEmbeddedStyle by mutableStateOf(false)
+    var subEmbeddedStyle: Boolean
+        get() = _subEmbeddedStyle
+        set(v) { _subEmbeddedStyle = v; sp?.edit()?.putBoolean("subEmbeddedStyle", v)?.apply() }
+
+    /** 视频解码策略：0 硬解优先（自动回落软解） / 1 优先软解（解决部分盒子杜比/10bit 花屏偏色） */
+    private var _decodeMode by mutableIntStateOf(0)
+    var decodeMode: Int
+        get() = _decodeMode
+        set(v) { _decodeMode = v.coerceIn(0, 1); sp?.edit()?.putInt("decodeMode", _decodeMode)?.apply() }
+
+    /** 全局默认画面比例：0 自适应 / 1 填充 / 2 拉伸 / 3 16:9 / 4 4:3（点播按剧记忆，此项为新片默认和直播共用） */
     private var _aspectMode by mutableIntStateOf(0)
     var aspectMode: Int
         get() = _aspectMode
@@ -139,9 +151,18 @@ object Prefs {
         _dlMetered = p.getBoolean("dlMetered", false)
         _tvLinkEnabled = p.getBoolean("tvLinkEnabled", true)
         _searchAll = p.getBoolean("searchAll", true)
-        _subSize = p.getInt("subSize", 1).coerceIn(0, 3)
+        // 兼容迁移老版本的 4 档字号（小/标准/大/特大）到连续百分比
+        _subSizePct = if (p.contains("subSizePct")) {
+            p.getInt("subSizePct", 54).coerceIn(30, 100)
+        } else {
+            val oldSize = p.getInt("subSize", 1).coerceIn(0, 3)
+            listOf(42, 54, 66, 80)[oldSize]
+        }
         _subStyle = p.getInt("subStyle", 0).coerceIn(0, 2)
-        _subBottom = p.getInt("subBottom", 1).coerceIn(0, 2)
+        // 新版采用全屏黑边字幕，首次升级默认 2% 贴合底部黑边
+        _subBottomPct = p.getInt("subBottomPct", 2).coerceIn(0, 35)
+        _subEmbeddedStyle = p.getBoolean("subEmbeddedStyle", false)
+        _decodeMode = p.getInt("decodeMode", 0).coerceIn(0, 1)
         _aspectMode = p.getInt("aspectMode", 0).coerceIn(0, 4)
         _liveInvertZap = p.getBoolean("liveInvertZap", false)
         phone = dev.personal.tv.ui.phone.UiMode.phone(ctx)

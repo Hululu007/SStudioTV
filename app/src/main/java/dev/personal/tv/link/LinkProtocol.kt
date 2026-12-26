@@ -118,6 +118,15 @@ data class ControlRequest(
     val speed: Float? = null,
     val query: String? = null,
     val volume: Int? = null,
+    val bottomPct: Int? = null,
+)
+
+/** 手机端推送外挂字幕到电视（支持传 UTF-8/GBK 文本内容或直接传在线字幕 URL） */
+data class PushSubtitleRequest(
+    val name: String = "",
+    val format: String = "",
+    val url: String? = null,
+    val content: String? = null,
 )
 
 data class SyncPayload(

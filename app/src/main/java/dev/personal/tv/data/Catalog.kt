@@ -451,6 +451,8 @@ object Store {
     val hiddenOps = mutableStateMapOf<String, dev.personal.tv.link.SyncOp>()
     /** 单剧片头/片尾跳过配置（titleId -> SkipSpec），随 store.json 持久化 */
     val skips = mutableStateMapOf<String, SkipSpec>()
+    /** 单剧播放偏好（画面比例 / 倍速 / 字幕偏移），随 store.json 持久化 */
+    val playPrefs = mutableStateMapOf<String, TitlePlayPref>()
 
     private lateinit var file: File
     private class Saved(
@@ -460,6 +462,7 @@ object Store {
         val wishOps: Map<String, dev.personal.tv.link.SyncOp>? = null,
         val hiddenOps: Map<String, dev.personal.tv.link.SyncOp>? = null,
         val skips: Map<String, SkipSpec>? = null,
+        val playPrefs: Map<String, TitlePlayPref>? = null,
     )
 
     @OptIn(FlowPreview::class)
@@ -489,13 +492,17 @@ object Store {
                     loaded.skips?.forEach { (k, v) ->
                         if (k != null && v != null && (v.introSec > 0 || v.outroSec > 0)) skips.putIfAbsent(k, v)
                     }
+                    @Suppress("SENSELESS_COMPARISON")
+                    loaded.playPrefs?.forEach { (k, v) ->
+                        if (k != null && v != null && !v.isDefault) playPrefs.putIfAbsent(k, v)
+                    }
                     // 兼容老版本 store.json：已有条目给一个基准时间戳 1，不覆盖后续真实操作
                     wish.forEach { id -> wishOps.putIfAbsent(id, dev.personal.tv.link.SyncOp(true, 1L)) }
                     hidden.forEach { id -> hiddenOps.putIfAbsent(id, dev.personal.tv.link.SyncOp(true, 1L)) }
                 }
             }
             snapshotFlow {
-                Saved(progress.values.toList(), wish.toList(), hidden.toList(), wishOps.toMap(), hiddenOps.toMap(), skips.toMap())
+                Saved(progress.values.toList(), wish.toList(), hidden.toList(), wishOps.toMap(), hiddenOps.toMap(), skips.toMap(), playPrefs.toMap())
             }.drop(1).debounce(800).collect { saved ->
                 runCatching { saveJson(file, saved) }.onFailure { Log.w("Store", "save", it) }
             }
@@ -517,6 +524,32 @@ object Store {
             outroSec = (outroSec ?: cur.outroSec).coerceIn(0, 600),
         )
         if (next.introSec == 0 && next.outroSec == 0) skips.remove(id) else skips[id] = next
+    }
+
+    fun playPrefOf(id: String): TitlePlayPref = playPrefs[id] ?: TitlePlayPref()
+
+    fun setPlayPref(
+        id: String,
+        aspectMode: Int? = null,
+        clearAspect: Boolean = false,
+        speed: Float? = null,
+        clearSpeed: Boolean = false,
+        subOffsetMs: Long? = null,
+    ) {
+        val cur = playPrefOf(id)
+        val nextAspect = when {
+            clearAspect -> null
+            aspectMode != null -> aspectMode.coerceIn(0, 4)
+            else -> cur.aspectMode
+        }
+        val nextSpeed = when {
+            clearSpeed -> null
+            speed != null -> speed.takeIf { it.isFinite() }?.coerceIn(0.5f, 3f)?.takeUnless { it == 1f }
+            else -> cur.speed
+        }
+        val nextOffset = (subOffsetMs ?: cur.subOffsetMs).coerceIn(-30_000L, 30_000L)
+        val next = TitlePlayPref(aspectMode = nextAspect, speed = nextSpeed, subOffsetMs = nextOffset)
+        if (next.isDefault) playPrefs.remove(id) else playPrefs[id] = next
     }
 
     fun continueWatching(): List<Pair<Title, Progress>> =

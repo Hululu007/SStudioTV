@@ -46,9 +46,12 @@ object AudioFx {
     private val nightPref = Pref("night", true)
     private val levelPref = Pref("level", true)
     private val dialogPref = Pref("dialog", false)
+    private val passthroughPref = Pref("passthrough", false)
     var night by nightPref
     var level by levelPref
     var dialog by dialogPref
+    /** 音频源码直通（跳过 PCM 夜间/对白 DSP，交由外接回音壁/功放解码） */
+    var passthrough by passthroughPref
 
     /** 当前拉平增益（dB），播放器上显示 */
     @Volatile var agcDb = 0.0
@@ -57,12 +60,12 @@ object AudioFx {
     fun init(ctx: Context) {
         val p = ctx.getSharedPreferences("audio", Context.MODE_PRIVATE)
         sp = p
-        listOf(nightPref, levelPref, dialogPref).forEach { it.load(p) }
+        listOf(nightPref, levelPref, dialogPref, passthroughPref).forEach { it.load(p) }
     }
 
     /**
      * ExoPlayer 用这个 RenderersFactory：
-     * - 音频经过 [Processor]（夜间压缩/拉平/对白增强）；
+     * - 未开启源码直通时，音频经过 [Processor]（夜间压缩/拉平/对白增强）；开启源码直通时跳过 PCM DSP 便于功放/回音壁接管；
      * - 启用 EXTENSION_RENDERER_MODE_ON（硬解优先，设备不支持 AC3/EAC3/DTS/TrueHD/MLP 等编码时自动无感回落 FFmpeg 软解）；
      * - 可选注入 [subtitleOffsetMs] 时间轴偏移渲染器，用于外挂/内嵌字幕提前或延迟微调。
      */
@@ -71,10 +74,13 @@ object AudioFx {
         ctx: Context,
         selector: MediaCodecSelector = MediaCodecSelector.DEFAULT,
         subtitleOffsetMs: (() -> Long)? = null,
+        audioPassthrough: Boolean = passthrough,
     ) = object : DefaultRenderersFactory(ctx) {
         override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
             DefaultAudioSink.Builder(context)
-                .setAudioProcessors(arrayOf(Processor()))
+                .apply {
+                    if (!audioPassthrough) setAudioProcessors(arrayOf(Processor()))
+                }
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .build()

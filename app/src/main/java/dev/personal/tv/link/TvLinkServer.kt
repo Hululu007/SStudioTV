@@ -12,7 +12,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.google.gson.Gson
 import dev.personal.tv.data.Catalog
+import dev.personal.tv.data.Prefs
 import dev.personal.tv.data.Store
+import dev.personal.tv.media.OnlineSubtitle
+import dev.personal.tv.media.SubtitleSearch
 import dev.personal.tv.source.Remote
 import dev.personal.tv.source.Sources
 import dev.personal.tv.ui.Navigator
@@ -523,6 +526,11 @@ object TvLinkServer {
                     ps.touch(); ps.setRate(sp)
                     ApiResult(true, "倍速 ${sp}x")
                 }
+                "sub_bottom" -> {
+                    val pct = req.bottomPct ?: return@onMain ApiResult(false, error = "missing_bottomPct")
+                    Prefs.subBottomPct = pct
+                    ApiResult(true, "字幕底边距 ${Prefs.subBottomPct}%")
+                }
                 "vol_up" -> {
                     audio?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
                     ApiResult(true, "音量已调大")
@@ -623,13 +631,53 @@ object TvLinkServer {
             Navigator.current?.toast("手机删除片源：${target.name}")
             SourcesResponse(currentUrl = Sources.url, list = Sources.list.toList())
         }
+
+        override fun pushSubtitle(req: PushSubtitleRequest): ApiResult {
+            val ps = onMain(5_000L) { activePlaySession(Navigator.current) }
+                ?: return ApiResult(false, error = "电视当前没有在播放视频")
+            @Suppress("SENSELESS_COMPARISON")
+            val name = req.name.orEmpty().trim().ifBlank { "手机推送字幕.srt" }
+            @Suppress("SENSELESS_COMPARISON")
+            val fmt = req.format.orEmpty().trim()
+            val track = runCatching {
+                val url = req.url?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                if (!req.content.isNullOrBlank()) {
+                    SubtitleSearch.saveLocalBytes(ctx, name, req.content.toByteArray(Charsets.UTF_8), fmt)
+                } else if (url != null) {
+                    runBlocking {
+                        withTimeoutOrNull(20_000L) {
+                            SubtitleSearch.downloadToLocal(ctx, OnlineSubtitle(url, name, url, fmt.ifBlank { SubtitleSearch.guessExt(url) }))
+                        } ?: error("电视下载字幕超时")
+                    }
+                } else {
+                    error("缺少字幕内容或链接")
+                }
+            }.getOrElse { e ->
+                return ApiResult(false, error = e.message ?: "字幕解析失败")
+            }
+            return onMain(10_000L) {
+                if (ps.released) return@onMain ApiResult(false, error = "电视已退出播放")
+                val ok = ps.addExternalSubtitle(track)
+                if (ok) {
+                    Navigator.current?.toast("已加载手机推送的字幕：${track.name}")
+                    lastEvent = "推送字幕：${track.name}"
+                    ApiResult(true, "电视已加载字幕：${track.name}")
+                } else {
+                    ApiResult(false, error = "当前播放地址尚未就绪，稍后再试")
+                }
+            }
+        }
     }
 
     internal class HttpServer(hostname: String?, port: Int, private val router: LinkRouter) : NanoHTTPD(hostname, port) {
         override fun serve(session: IHTTPSession): Response {
             val path = session.uri.substringBefore('?').trimEnd('/').ifEmpty { "/" }
             val body = if (session.method == Method.POST || session.method == Method.PUT) {
-                val maxBytes = if (path == "/api/v1/sync") MAX_SYNC_BODY else MAX_JSON_BODY
+                val maxBytes = when (path) {
+                    "/api/v1/sync" -> MAX_SYNC_BODY
+                    "/api/v1/subtitle" -> MAX_SUBTITLE_BODY
+                    else -> MAX_JSON_BODY
+                }
                 val read = readBodyUtf8(session, maxBytes)
                 if (read == null) {
                     return newFixedLengthResponse(
@@ -702,6 +750,7 @@ object TvLinkServer {
         companion object {
             private const val MAX_JSON_BODY = 64 * 1024
             private const val MAX_SYNC_BODY = 2 * 1024 * 1024
+            private const val MAX_SUBTITLE_BODY = 4 * 1024 * 1024
         }
     }
 
