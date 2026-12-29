@@ -56,9 +56,9 @@ object PanLogin {
 
     private var sp: android.content.SharedPreferences? = null
     /** 经真实播放成功验证过的网盘（如「夸克」），跨重启持久化，解决饭太硬等无配置中心状态接口时误把已登夸克标成未登录 */
-    private val unlocked = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val unlocked: MutableSet<String> = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
     /** 本次或历史明确收到「需扫码登录/失效」报错的网盘（如「UC」），同片切线直接跳过不白等 */
-    private val locked = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val locked: MutableSet<String> = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
 
     fun init(ctx: android.content.Context) {
         val p = ctx.applicationContext.getSharedPreferences("pan_login", android.content.Context.MODE_PRIVATE)

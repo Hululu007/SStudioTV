@@ -124,7 +124,7 @@ object ConfigLoader {
      * 3. 图片后面藏 base64：找到 xxxxxxxx** 之后的部分
      */
     fun decode(raw: String): String {
-        val s = raw.trim().removePrefix("﻿")
+        val s = raw.trim().removePrefix("\uFEFF")
         if (s.startsWith("{") || s.startsWith("[")) return s
         if (s.startsWith("2423")) return decode(aesCbc(s))
         val m = Regex("[A-Za-z0-9]{8}\\*\\*").find(s)

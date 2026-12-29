@@ -155,7 +155,11 @@ class LinkRouter(
                 bucket.addLast(now)
                 failedGlobal.addLast(now)
                 if (failedByIp.size > 64) {
-                    failedByIp.entries.removeIf { it.value.isEmpty() || now - it.value.last() > 60_000L }
+                    val it = failedByIp.entries.iterator()
+                    while (it.hasNext()) {
+                        val entry = it.next()
+                        if (entry.value.isEmpty() || now - entry.value.last() > 60_000L) it.remove()
+                    }
                 }
             }
             matched

@@ -648,7 +648,7 @@ class PlaySession(
             (listOfNotNull(line, sel) + old.lines.filter { it.key in adopted }).forEach { l ->
                 if (l.siteKey != LOCAL) { Lines.adopt(fresh, l); keep += l.key }
             }
-            old.failed.forEach { (k, v) -> if (k in keep) fresh.failed.putIfAbsent(k, v) }
+            old.failed.forEach { (k, v) -> if (k in keep && !fresh.failed.containsKey(k)) fresh.failed[k] = v }
             set = fresh
         }
     }
@@ -1276,7 +1276,7 @@ class PlaySession(
                 lastBadFmt -> "返回了无效页面或失效链接"
                 else -> "视频加载超时或链接失效"
             }
-            set.failed.putIfAbsent(l.key, reason)
+            if (!set.failed.containsKey(l.key)) set.failed[l.key] = reason
             Log.i(TAG, "✗ ${l.key} $reason")
             player.stop()
             return false

@@ -28,7 +28,7 @@ import java.util.concurrent.ConcurrentHashMap
 object Stills {
     private const val TAG = "Stills"
     private val map = mutableStateMapOf<String, String>()
-    private val pending: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val pending: MutableSet<String> = java.util.Collections.newSetFromMap(ConcurrentHashMap())
     /** 一次最多查两部，别和搜索、详情抢豆瓣的请求额度 */
     private val gate = Semaphore(2)
     private var file: File? = null
@@ -47,7 +47,7 @@ object Stills {
             if (!loaded.isNullOrEmpty()) {
                 withContext(Dispatchers.Main) {
                     @Suppress("SENSELESS_COMPARISON")
-                    loaded.forEach { (k, v) -> if (k != null && v != null) map.putIfAbsent(k, v) }
+                    loaded.forEach { (k, v) -> if (k != null && v != null && !map.containsKey(k)) map[k] = v }
                 }
             }
             // 防抖批量落盘：连续查多张剧照合并为一次原子写盘，避免频繁 fsync 拖慢老盒子闪存

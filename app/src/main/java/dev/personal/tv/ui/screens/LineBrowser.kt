@@ -153,7 +153,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.EpisodePane(
     val numeric = Eps.numeric(eps, t.name, t.isVariety)
     val tIdx = targetIndex(t, line, target)
     // 上次在这条线路里停的那一集（名字#第几个同名）> 目标集 > 第一个
-    val occ = remember(eps) { val seen = HashMap<String, Int>(); eps.map { e -> seen.merge(e.name, 1, Int::plus)!! } }
+    val occ = remember(eps) { val seen = HashMap<String, Int>(); eps.map { e -> val c = (seen[e.name] ?: 0) + 1; seen[e.name] = c; c } }
     fun key(i: Int) = "${line.key}|${eps[i].name}#${occ[i]}"
     val entry = (startEp?.let { k -> eps.indices.firstOrNull { key(it) == k } } ?: tIdx).coerceAtLeast(0).coerceAtMost((eps.size - 1).coerceAtLeast(0))
     var focusedName by remember(line.key) { mutableStateOf<String?>(null) }

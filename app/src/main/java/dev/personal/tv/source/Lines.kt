@@ -111,18 +111,15 @@ internal object SiteBreaker {
         return st.openUntil > now
     }
 
-    fun recordTimeout(siteKey: String, now: Long = System.currentTimeMillis()): Boolean {
-        var opened = false
-        map.compute(siteKey) { _, prev ->
-            val count = (prev?.timeouts ?: 0) + 1
-            if (count >= FAIL_THRESHOLD) {
-                opened = true
-                State(timeouts = count, openUntil = now + COOLDOWN_MS)
-            } else {
-                State(timeouts = count, openUntil = 0L)
-            }
+    fun recordTimeout(siteKey: String, now: Long = System.currentTimeMillis()): Boolean = synchronized(map) {
+        val count = (map[siteKey]?.timeouts ?: 0) + 1
+        if (count >= FAIL_THRESHOLD) {
+            map[siteKey] = State(timeouts = count, openUntil = now + COOLDOWN_MS)
+            true
+        } else {
+            map[siteKey] = State(timeouts = count, openUntil = 0L)
+            false
         }
-        return opened
     }
 
     fun recordSuccess(siteKey: String) {

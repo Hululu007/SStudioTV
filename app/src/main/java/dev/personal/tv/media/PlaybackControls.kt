@@ -291,6 +291,7 @@ object TrackHelper {
         else -> mime?.substringAfter('/')?.uppercase(Locale.US).orEmpty()
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun hdrLabel(mime: String?, colorInfo: ColorInfo?): String {
         if (mime.equals("video/dolby-vision", ignoreCase = true)) return "DV"
         val ct = colorInfo?.colorTransfer ?: return ""
@@ -307,6 +308,7 @@ object TrackHelper {
         return n.startsWith("c2.android.") || n.startsWith("omx.google.") || n.contains(".sw.") || n.contains("ffmpeg")
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun extractMediaStats(
         videoFormat: Format?,
         audioFormat: Format?,

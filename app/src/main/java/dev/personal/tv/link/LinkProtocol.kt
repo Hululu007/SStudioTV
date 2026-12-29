@@ -419,10 +419,10 @@ object LinkSync {
         remoteOps: Map<String, SyncOp>,
     ): Pair<List<String>, Map<String, SyncOp>> {
         val lOps = HashMap<String, SyncOp>(localOps)
-        localList.forEach { id -> lOps.putIfAbsent(id, SyncOp(present = true, at = 1L)) }
+        localList.forEach { id -> if (!lOps.containsKey(id)) lOps[id] = SyncOp(present = true, at = 1L) }
 
         val rOps = HashMap<String, SyncOp>(remoteOps)
-        remoteList.forEach { id -> rOps.putIfAbsent(id, SyncOp(present = true, at = 1L)) }
+        remoteList.forEach { id -> if (!rOps.containsKey(id)) rOps[id] = SyncOp(present = true, at = 1L) }
 
         val allIds = LinkedHashSet<String>()
         allIds.addAll(localList)
@@ -447,7 +447,7 @@ object LinkSync {
 
         val orderIndex = HashMap<String, Int>()
         localList.forEachIndexed { i, id -> orderIndex[id] = i }
-        remoteList.forEachIndexed { i, id -> orderIndex.putIfAbsent(id, localList.size + i) }
+        remoteList.forEachIndexed { i, id -> if (!orderIndex.containsKey(id)) orderIndex[id] = localList.size + i }
 
         val presentList = mergedOps.entries
             .filter { it.value.present }

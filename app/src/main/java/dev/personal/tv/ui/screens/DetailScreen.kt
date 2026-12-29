@@ -555,7 +555,7 @@ private fun NamedEpisodeRow(
     val watched = w?.plus(1)
     val cur = if (w == null) 1 else if (p!!.finishedEp) (Eps.nextAfter(eps, w, t.name).takeIf { it >= 0 } ?: w) + 1 else w + 1
     // 同名的分集（每周都叫「加更版」）：焦点记忆按「名字 + 第几个同名的」记
-    val occ = remember(eps) { val seen = HashMap<String, Int>(); eps.map { e -> seen.merge(e.name, 1, Int::plus)!! } }
+    val occ = remember(eps) { val seen = HashMap<String, Int>(); eps.map { e -> val c = (seen[e.name] ?: 0) + 1; seen[e.name] = c; c } }
     val groups = remember(eps) { eps.indices.groupBy { Eps.group(eps[it].name, t.name) }.toSortedMap() }
     var g by remember(line.key) { mutableIntStateOf(Eps.group(eps.getOrNull(cur - 1)?.name ?: "", t.name).takeIf { it in groups } ?: groups.firstKey()) }
     val shown = groups[g] ?: eps.indices.toList()

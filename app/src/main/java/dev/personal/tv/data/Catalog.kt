@@ -40,7 +40,7 @@ private val fileLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
  * 按文件路径加锁，避免并发保存同时写同一个 .tmp 导致文件损坏。
  */
 internal fun saveJson(f: File, v: Any) {
-    val lock = fileLocks.computeIfAbsent(f.absolutePath) { Any() }
+    val lock = fileLocks[f.absolutePath] ?: Any().let { fileLocks.putIfAbsent(f.absolutePath, it) ?: it }
     synchronized(lock) {
         val tmp = File(f.parentFile, f.name + ".tmp")
         java.io.FileOutputStream(tmp).use { out ->
@@ -67,7 +67,7 @@ object Catalog {
     private val heats = mutableStateMapOf<String, Heat>()
     private val recs = mutableStateMapOf<String, List<String>>()
     private var hotAt = 0L
-    private val inflight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val inflight: MutableSet<String> = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
     /** 仅在数据实际改动时递增，供防抖落盘监听，避免每次快照全表扫描 titles.values */
     private var dirtyVersion by androidx.compose.runtime.mutableIntStateOf(0)
     private fun markDirty() { dirtyVersion++ }
@@ -264,7 +264,7 @@ object Catalog {
     suspend fun ensureFull(id: String, background: Boolean = false): Title? {
         titles[id]?.takeIf { it.full }?.let { if (!background && it.airing) appScope.launch { refreshAiring(id) }; return it }
         val t = titles[id] ?: return null
-        val lock = detailLocks.computeIfAbsent(id) { Mutex() }
+        val lock = detailLocks[id] ?: Mutex().let { detailLocks.putIfAbsent(id, it) ?: it }
         return lock.withLock {
             titles[id]?.takeIf { it.full }?.let { return@withLock it }
             runCatching { withContext(Dispatchers.IO) { Douban.detail(id, t.dtype, background = background) } }
@@ -278,7 +278,7 @@ object Catalog {
     }
 
     /** 本次启动已经重拉过集数的，不重复拉 */
-    private val airingChecked = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val airingChecked: MutableSet<String> = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
 
     /**
      * 连载中的剧重拉详情看出到第几集、完结没有。补全过的条目存在 catalog.json 里不会再拉，
@@ -390,7 +390,7 @@ object Catalog {
                         .thenByDescending { it.id in mine }
                         .thenByDescending { it.ratingCount },
                 )
-                .forEach { out.putIfAbsent(it.id, it) }
+                .forEach { if (!out.containsKey(it.id)) out[it.id] = it }
             out.values.filter { it.id !in hidden }.take(60)
         }
     }
@@ -480,25 +480,25 @@ object Store {
                 withContext(Dispatchers.Main) {
                     @Suppress("SENSELESS_COMPARISON")
                     loaded.progress?.filter { it != null && it.titleId != null }?.forEach {
-                        progress.putIfAbsent(it.titleId, it)
+                        if (!progress.containsKey(it.titleId)) progress[it.titleId] = it
                     }
                     loaded.wish?.filterNotNull()?.forEach { if (it !in wish) wish.add(it) }
                     loaded.hidden?.filterNotNull()?.forEach { if (it !in hidden) hidden.add(it) }
                     @Suppress("SENSELESS_COMPARISON")
-                    loaded.wishOps?.forEach { (k, v) -> if (k != null && v != null) wishOps.putIfAbsent(k, v) }
+                    loaded.wishOps?.forEach { (k, v) -> if (k != null && v != null && !wishOps.containsKey(k)) wishOps[k] = v }
                     @Suppress("SENSELESS_COMPARISON")
-                    loaded.hiddenOps?.forEach { (k, v) -> if (k != null && v != null) hiddenOps.putIfAbsent(k, v) }
+                    loaded.hiddenOps?.forEach { (k, v) -> if (k != null && v != null && !hiddenOps.containsKey(k)) hiddenOps[k] = v }
                     @Suppress("SENSELESS_COMPARISON")
                     loaded.skips?.forEach { (k, v) ->
-                        if (k != null && v != null && (v.introSec > 0 || v.outroSec > 0)) skips.putIfAbsent(k, v)
+                        if (k != null && v != null && (v.introSec > 0 || v.outroSec > 0) && !skips.containsKey(k)) skips[k] = v
                     }
                     @Suppress("SENSELESS_COMPARISON")
                     loaded.playPrefs?.forEach { (k, v) ->
-                        if (k != null && v != null && !v.isDefault) playPrefs.putIfAbsent(k, v)
+                        if (k != null && v != null && !v.isDefault && !playPrefs.containsKey(k)) playPrefs[k] = v
                     }
                     // 兼容老版本 store.json：已有条目给一个基准时间戳 1，不覆盖后续真实操作
-                    wish.forEach { id -> wishOps.putIfAbsent(id, dev.personal.tv.link.SyncOp(true, 1L)) }
-                    hidden.forEach { id -> hiddenOps.putIfAbsent(id, dev.personal.tv.link.SyncOp(true, 1L)) }
+                    wish.forEach { id -> if (!wishOps.containsKey(id)) wishOps[id] = dev.personal.tv.link.SyncOp(true, 1L) }
+                    hidden.forEach { id -> if (!hiddenOps.containsKey(id)) hiddenOps[id] = dev.personal.tv.link.SyncOp(true, 1L) }
                 }
             }
             snapshotFlow {

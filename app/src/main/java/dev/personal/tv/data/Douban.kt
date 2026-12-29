@@ -67,7 +67,7 @@ object Douban {
 
     /** 接口结果的磁盘缓存：filesDir/douban/<sha1>，文件修改时间就是拉取时间 */
     private var dir: File? = null
-    private val refreshing: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val refreshing: MutableSet<String> = java.util.Collections.newSetFromMap(ConcurrentHashMap())
     private val bg = Executors.newFixedThreadPool(2) { r -> Thread(r, "douban-bg").apply { isDaemon = true } }
 
     /** 分域名限流退避（m.douban.com 被限不影响 movie.douban.com 兜底） */
@@ -168,7 +168,11 @@ object Douban {
                 client.newCall(req).execute().use { r ->
                     val body = r.body?.string().orEmpty()
                     if (r.code == 403 || r.code == 429) {
-                        val strikes = hostStrikes.merge(host, 1, Int::plus) ?: 1
+                        val strikes = synchronized(hostStrikes) {
+                            val next = (hostStrikes[host] ?: 0) + 1
+                            hostStrikes[host] = next
+                            next
+                        }
                         val cooldownMs = when (strikes) {
                             1 -> 45_000L
                             2 -> 90_000L
