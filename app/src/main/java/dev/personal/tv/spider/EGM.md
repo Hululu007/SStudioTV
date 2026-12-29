@@ -4,7 +4,7 @@
 Implements out-of-process CatVod plugin execution across the UI process and the isolated `:spider` process, including the Binder host service (`SpiderService`), resilient UI-side IPC client (`SpiderClient`), in-`:spider` plugin settings UI (`PluginSettingsActivity`) for plugin-owned Android dialogs, and hidden-API Toast interception (`QuietToasts`).
 
 ## Interface
-- `[SpiderService.kt:SpiderService]` — Android `Service` running in the `:spider` process; returns an `ISpiderHost.Stub` binder from `[SpiderService.kt:SpiderService.onBind]` implementing `call`, `port`, and `releasePort`.
+- `[SpiderService.kt:SpiderService]` — Android `Service` running in the `:spider` process; returns an `ISpiderHost.Stub` binder from `[SpiderService.kt:SpiderService.onBind]` implementing `call`, `port`, `releasePort`, and `shutdown`.
 - `[SpiderClient.kt:SpiderClient]` — UI-process IPC client singleton:
   - `[SpiderClient.kt:SpiderClient.onDeath]` — `@Volatile` callback receiving human-readable `:spider` process exit reasons.
   - `[SpiderClient.kt:SpiderClient.init]` — `init(ctx: Context)` records `applicationContext` without spawning `:spider`.
@@ -12,6 +12,7 @@ Implements out-of-process CatVod plugin execution across the UI process and the 
   - `[SpiderClient.kt:SpiderClient.call]` — Blocking RPC method forwarding spider calls and decoding `'0'`/`'F'`/`'1'` responses.
   - `[SpiderClient.kt:SpiderClient.reclaimPort]` — Blocking call to `ISpiderHost.port()` when already bound/connected (no-op before first bind), returning the local proxy port (or `0` on failure).
   - `[SpiderClient.kt:SpiderClient.releasePort]` — Blocking call to `ISpiderHost.releasePort()` when connected on background transition.
+  - `[SpiderClient.kt:SpiderClient.reset]` — Increments connection generation, unbinds `SpiderService`, and asynchronously invokes `ISpiderHost.shutdown()` so source switches and cache resets recycle `:spider` without triggering bound-service crash backoff.
 - `[PluginSettingsActivity.kt:PluginSettingsActivity]` — Compose `ComponentActivity` hosted in the `:spider` process for plugin configuration screens and QR/dialog interactions; launched via `[PluginSettingsActivity.kt:PluginSettingsActivity.Companion.open]`.
 - `[QuietToasts.kt:QuietToasts]` — Plugin-process Toast silencer singleton exposing `@Volatile var allow: Boolean` (`[QuietToasts.kt:QuietToasts.allow]`) and `[QuietToasts.kt:QuietToasts.install]`.
 

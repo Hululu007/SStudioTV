@@ -111,10 +111,14 @@ object MediaCache {
             loader.diskCache?.clear()
         }
         clearDir(File(c.cacheDir, "posters"))
-        // 3. 清理豆瓣接口磁盘缓存与插件临时缓存
+        // 3. 清理豆瓣接口磁盘缓存与插件临时缓存（含优化后 DEX），并回收 :spider 进程以便异常插件免重装恢复
         clearDir(File(c.filesDir, "douban"))
         clearDir(File(c.cacheDir, "jar"))
+        clearDir(File(c.codeCacheDir, "jar"))
         clearDir(File(c.cacheDir, "spider-out"))
+        dev.personal.tv.source.Lines.clear()
+        dev.personal.tv.source.Sites.clear()
+        dev.personal.tv.spider.SpiderClient.reset()
         return cacheStats(c)
     }
 

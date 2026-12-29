@@ -80,15 +80,19 @@ object Sources {
         if (url == e.url) return
         Lines.clear()
         Sites.clear()
+        PanLogin.onSourceChanged(e.url)
+        dev.personal.tv.spider.SpiderClient.reset()
         name = e.name; url = e.url; cfg = null
         prefs.edit().putString("url", e.url).putString("name", e.name).apply()
     }
 
-    /** 清除当前片源的配置与搜索缓存，供加载失败时按 OK 重试 */
+    /** 清除当前片源的配置、搜索缓存并重启插件进程，供加载失败或插件异常时按 OK 恢复 */
     fun reload() {
         cfg = null
         Lines.clear()
         Sites.clear()
+        PanLogin.onSourceChanged(url)
+        dev.personal.tv.spider.SpiderClient.reset()
     }
 
     fun remove(e: Entry) {
@@ -96,7 +100,9 @@ object Sources {
         save()
         if (url == e.url) {
             list.firstOrNull()?.let { select(it) } ?: run {
-                name = ""; url = null; cfg = null; Lines.clear()
+                name = ""; url = null; cfg = null; Lines.clear(); Sites.clear()
+                PanLogin.onSourceChanged(null)
+                dev.personal.tv.spider.SpiderClient.reset()
                 prefs.edit().remove("url").remove("name").apply()
             }
         }

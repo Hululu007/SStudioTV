@@ -87,6 +87,13 @@ class PluginSettingsActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // 插件进程里没初始化过设置；字号由主界面打开时带过来（跨进程的 SharedPreferences 有缓存，读到的可能是旧值）
         dev.personal.tv.data.Prefs.init(applicationContext)
+        // 若直接进入插件设置中心（尚未绑定 SpiderService），确保本地代理端口与口令已就绪
+        Thread({
+            if (dev.personal.tv.source.LocalServer.token == null) {
+                dev.personal.tv.source.LocalServer.token = dev.personal.tv.source.LanToken.get(applicationContext)
+            }
+            dev.personal.tv.source.LocalServer.start()
+        }, "plugin-settings-proxy").start()
         val i = intent
         i.getFloatExtra("textScale", 0f).takeIf { it > 0f }?.let { dev.personal.tv.data.Prefs.useTextScale(it) }
         val jar = i.getStringExtra("jar") ?: return finish()

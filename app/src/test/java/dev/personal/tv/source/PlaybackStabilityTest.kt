@@ -124,4 +124,38 @@ class PlaybackStabilityTest {
         assertTrue(sp.toleranceBeforeUs in 1_000_000L..5_000_000L)
         assertTrue(sp.toleranceAfterUs in 500_000L..3_000_000L)
     }
+
+    @Test fun panLoginIsolatesStateAcrossSourcesAndSpiderResetIsSafe() {
+        PanLogin.resetForTest()
+        val wex = "http://new.example-wex.top"
+        val fty = "http://www.example-fty.com/tv"
+
+        PanLogin.onSourceChanged(wex)
+        PanLogin.updateStatus(
+            com.google.gson.JsonParser.parseString(
+                """{"code":0,"quarkCookie":true,"quarkLoginText":"有效","ucCookie":false}""",
+            ).asJsonObject,
+        )
+        assertTrue(PanLogin.isConfirmedUnlocked("夸克"))
+        assertTrue(PanLogin.isConfirmedLocked("UC"))
+        assertFalse(Lines.panLocked("夸父原2"))
+        assertTrue(Lines.panLocked("优汐智1"))
+
+        // 切到另一个片源：清空旧片源的配置中心 status，且不携带旧片源的 locked/unlocked 污染新片源
+        PanLogin.onSourceChanged(fty)
+        assertNull(PanLogin.last)
+        assertFalse(PanLogin.isConfirmedUnlocked("夸克"))
+        assertFalse(PanLogin.isConfirmedLocked("UC"))
+
+        // 在新片源记录自己的网盘状态，切回原片源后仍各自独立保留
+        PanLogin.markUnlocked("UC")
+        assertTrue(PanLogin.isConfirmedUnlocked("UC"))
+        PanLogin.onSourceChanged(wex)
+        assertTrue(PanLogin.isConfirmedUnlocked("夸克"))
+        assertTrue(PanLogin.isConfirmedLocked("UC"))
+
+        // 未绑定/测试环境下重置插件进程应安全无异常
+        SpiderClient.reset()
+        PanLogin.resetForTest()
+    }
 }

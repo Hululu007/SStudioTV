@@ -566,7 +566,7 @@ fun PhonePans() {
     }
     suspend fun refresh(b: PluginPortal.Base) {
         withContext(Dispatchers.IO) { runCatching { PluginPortal.api(b, "status") } }.getOrNull()
-            ?.takeIf { it.get("code")?.asInt == 0 }?.let { status = it; PanLogin.last = it }
+            ?.takeIf { it.get("code")?.asInt == 0 }?.let { status = it; PanLogin.updateStatus(it) }
     }
     LaunchedEffect(base) {
         val b = base ?: return@LaunchedEffect
@@ -589,7 +589,10 @@ fun PhonePans() {
                     "当前片源的插件把网盘登录放在它自带的「${a.site.name.replace(Regex("[^\\p{L}\\p{N} ]"), "").trim()}」里：进去选对应网盘的「扫码登录」。",
                     13.sp, Palette.T2, lines = 4, lineHeight = 19.sp, modifier = Modifier.padding(horizontal = PC.Edge, vertical = 8.dp),
                 )
-                Card { SettingRow("打开插件设置中心", "各家网盘的登录，以及播放、弹幕等插件选项", onClick = { PluginSettingsActivity.open(ctx, a.jar, a.md5, a.site) }) { Arrow() } }
+                Card { SettingRow("打开插件设置中心", "各家网盘的登录，以及播放、弹幕等插件选项", onClick = {
+                    Lines.clear()
+                    PluginSettingsActivity.open(ctx, a.jar, a.md5, a.site)
+                }) { Arrow() } }
             }
             b == null -> if (err != null) Empty("网盘登录打不开", err!!) else CenterNote("正在唤醒插件…")
             else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -691,6 +694,7 @@ private fun QrSheet(p: PanLogin.Pan, b: PluginPortal.Base, onDone: () -> Unit, o
                 if (r.str("status") == "success") {
                     over = true
                     nav.toast("${p.name} 登录好了")
+                    Lines.clear()
                     onDone()
                     break
                 }

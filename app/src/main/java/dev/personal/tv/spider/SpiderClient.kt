@@ -203,6 +203,29 @@ object SpiderClient {
         runCatching { h.releasePort() }
     }
 
+    /**
+     * 切换片源或清理缓存时干净回收 :spider 进程：
+     * 先递增代际并解绑服务，再通知 :spider 释放端口自退，避免不同片源的原生插件（wexguard/ftguard）与静态 Proxy/Init 互相污染，
+     * 且先解绑可防止系统误判为绑定服务频繁崩溃而触发 30 分钟退避重启。
+     */
+    fun reset() {
+        val prev = synchronized(connLock) {
+            generation++
+            val h = host
+            host = null
+            connectingLatch?.countDown()
+            connectingLatch = null
+            if (bound && ::app.isInitialized) {
+                runCatching { app.unbindService(conn) }
+                bound = false
+            }
+            h
+        }
+        if (prev != null) {
+            Thread({ runCatching { prev.shutdown() } }, "spider-reset").start()
+        }
+    }
+
     /** Android 11+ 能查到上一次进程退出的原因：被自己杀、崩溃、ANR… */
     private fun exitReason(): String {
         if (Build.VERSION.SDK_INT < 30) return "插件进程退出"

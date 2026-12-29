@@ -139,6 +139,7 @@ fun PansScreen() {
                     over = true
                     nav.toast("${p.name} 登录好了")
                     rescan = null
+                    dev.personal.tv.source.Lines.clear()
                     refresh(b)
                     scan = null
                     break
@@ -301,7 +302,10 @@ private fun SettingsEntry(st: PluginPortal.Settings) {
         PanRow(
             "打开插件设置中心", "夸克、UC、阿里、百度、115、天翼… 各家网盘的登录，以及播放、弹幕等插件选项",
             Modifier.width(420.dp).focusRequester(fr),
-            onFocus = {}, onClick = { PluginSettingsActivity.open(ctx, st.jar, st.md5, st.site) }, onMenu = null,
+            onFocus = {}, onClick = {
+                dev.personal.tv.source.Lines.clear()
+                PluginSettingsActivity.open(ctx, st.jar, st.md5, st.site)
+            }, onMenu = null,
         ) { fg -> T("›", 16.sp, fg) }
     }
     LaunchedEffect(Unit) { delay(80); runCatching { fr.requestFocus() } }

@@ -119,6 +119,16 @@ class SpiderService : Service() {
             LocalServer.start() // 回到前台时把 9978 拿回来
             return SpiderApi.port
         }
+
+        override fun shutdown() {
+            if (!restarting.compareAndSet(false, true)) return
+            Log.i(TAG, "收到重置指令，释放端口并干净退出 :spider 进程")
+            Thread({
+                runCatching { LocalServer.releasePrimary() }
+                runCatching { Thread.sleep(100) }
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }, "spider-shutdown").start()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder = binder

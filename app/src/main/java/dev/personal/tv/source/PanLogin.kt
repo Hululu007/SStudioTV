@@ -55,18 +55,51 @@ object PanLogin {
     var last by mutableStateOf<JsonObject?>(null)
 
     private var sp: android.content.SharedPreferences? = null
-    /** 经真实播放成功验证过的网盘（如「夸克」），跨重启持久化，解决饭太硬等无配置中心状态接口时误把已登夸克标成未登录 */
+    /** 当前活跃片源的隔离域 ID（不同片源插件的网盘登录互不串扰） */
+    @Volatile private var scopeId: String = "default"
+    /** 经真实播放成功验证过的网盘（如「夸克」），按片源隔离并跨重启持久化 */
     private val unlocked: MutableSet<String> = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
-    /** 本次或历史明确收到「需扫码登录/失效」报错的网盘（如「UC」），同片切线直接跳过不白等 */
+    /** 本次或历史明确收到「需扫码登录/失效」报错的网盘（如「UC」），按片源隔离，避免 A 源未登污染 B 源 */
     private val locked: MutableSet<String> = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
+    /** 内存分源快照（无 SharedPreferences 的单测与同会话切源直接复用） */
+    private val memUnlocked = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+    private val memLocked = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
 
-    fun init(ctx: android.content.Context) {
+    private fun scopeKey(sourceUrl: String?): String =
+        sourceUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { ColdResume.configId(it) } ?: "default"
+
+    fun init(ctx: android.content.Context, initialSourceUrl: String? = Sources.url) {
         val p = ctx.applicationContext.getSharedPreferences("pan_login", android.content.Context.MODE_PRIVATE)
         sp = p
+        loadScope(scopeKey(initialSourceUrl), migrateLegacyUnlocked = true)
+    }
+
+    /** 切换片源或重载片源时隔离网盘登录状态，清掉上一片源的配置中心缓存，防止跨源串味 */
+    fun onSourceChanged(sourceUrl: String?) {
+        last = null
+        loadScope(scopeKey(sourceUrl), migrateLegacyUnlocked = false)
+    }
+
+    private fun loadScope(id: String, migrateLegacyUnlocked: Boolean) {
+        scopeId = id
         unlocked.clear()
         locked.clear()
-        p.getStringSet("unlocked", emptySet())?.let { unlocked.addAll(it) }
-        p.getStringSet("locked", emptySet())?.let { locked.addAll(it) }
+        val p = sp
+        if (p != null) {
+            val uKey = "unlocked_$id"
+            val lKey = "locked_$id"
+            val savedU = p.getStringSet(uKey, null)
+            if (savedU != null) {
+                unlocked.addAll(savedU)
+            } else if (migrateLegacyUnlocked) {
+                // 仅迁移旧版已验证成功的网盘，绝不继承旧版全局 locked 防止误伤其它片源
+                p.getStringSet("unlocked", null)?.let { unlocked.addAll(it) }
+            }
+            p.getStringSet(lKey, null)?.let { locked.addAll(it) }
+        } else {
+            memUnlocked[id]?.let { unlocked.addAll(it) }
+            memLocked[id]?.let { locked.addAll(it) }
+        }
     }
 
     fun markUnlocked(pan: String) {
@@ -87,14 +120,22 @@ object PanLogin {
     /** 仅用于测试重置 */
     internal fun resetForTest() {
         last = null
+        scopeId = "default"
         unlocked.clear()
         locked.clear()
+        memUnlocked.clear()
+        memLocked.clear()
     }
 
     private fun persist() {
+        val id = scopeId
+        val uSnap = HashSet(unlocked)
+        val lSnap = HashSet(locked)
+        memUnlocked[id] = uSnap
+        memLocked[id] = lSnap
         sp?.edit()
-            ?.putStringSet("unlocked", HashSet(unlocked))
-            ?.putStringSet("locked", HashSet(locked))
+            ?.putStringSet("unlocked_$id", uSnap)
+            ?.putStringSet("locked_$id", lSnap)
             ?.apply()
     }
 
@@ -102,7 +143,7 @@ object PanLogin {
         last = st
         val on = loggedIn(st).toSet()
         for (p in all) {
-            val short = p.name.substringBefore(" ·").removeSuffix("网盘").removeSuffix("云盘")
+            val short = p.name.substringBefore(" ·").removeSuffix("网盘").removeSuffix("云盘").trim()
             if (on.any { short in it }) markUnlocked(short) else markLocked(short)
         }
     }

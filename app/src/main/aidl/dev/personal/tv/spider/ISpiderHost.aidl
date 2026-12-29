@@ -6,4 +6,6 @@ interface ISpiderHost {
     int port();
     /** 界面退到后台：把 9978 让出来（后台进程会被系统冻结，占着端口不应答，别的包的插件探测端口会卡 30 秒） */
     void releasePort();
+    /** 切换片源或清理插件缓存：释放本地代理端口并干净退出 :spider 进程，彻底隔绝不同片源原生插件之间的状态污染 */
+    void shutdown();
 }
