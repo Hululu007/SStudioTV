@@ -206,6 +206,10 @@ fun PhoneMine(header: Boolean = true) {
             SettingRow("预缓存", "播起来以后，后台把这集后面的部分和下一集存好，网慢也不卡；用流量时不存", onClick = { Prefs.precache = !Prefs.precache }) {
                 PhoneSwitch(Prefs.precache) { Prefs.precache = it }
             }
+            Divider()
+            SettingRow("去广告规则", "默认开启：自动过滤片源 M3U8 切片广告与网页嗅探广告", onClick = { Prefs.adFilter = !Prefs.adFilter }) {
+                PhoneSwitch(Prefs.adFilter) { Prefs.adFilter = it }
+            }
         }
 
         Group("下载")

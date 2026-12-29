@@ -1340,11 +1340,12 @@ class PlaySession(
         }
 
     private fun buildRemoteMediaItem(info: PlayInfo): Pair<DataSource.Factory, MediaItem> {
-        val ds = if (isLocalProxy(info.url)) {
+        val baseDs = if (isLocalProxy(info.url)) {
             MediaCache.upstream(info.headers, meter)
         } else {
             MediaCache.factory(info.headers, MediaCache.play, meter)
         }
+        val ds = dev.personal.tv.media.AdFilterDataSourceFactory(baseDs) { cfg?.rules.orEmpty() }
         val allSubs = info.subs + userAddedSubs
         val subConfigs = buildSubtitleConfigurations(allSubs)
         currentExternalSubLabels = allSubs.map { it.name }.toSet()

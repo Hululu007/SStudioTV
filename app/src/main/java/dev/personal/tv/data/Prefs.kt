@@ -28,6 +28,12 @@ object Prefs {
         get() = _precache
         set(v) { _precache = v; sp?.edit()?.putBoolean("precache", v)?.apply() }
 
+    private var _adFilter by mutableStateOf(true)
+    /** 去广告规则（默认开启）：自动过滤 M3U8 切片插播广告与网页嗅探广告域名 */
+    var adFilter: Boolean
+        get() = _adFilter
+        set(v) { _adFilter = v; sp?.edit()?.putBoolean("adFilter", v)?.apply() }
+
     private var _searchAll by mutableStateOf(true)
     /** 搜片、找线路时把其它片源里的采集站也一起搜（[dev.personal.tv.source.CrossSources]） */
     var searchAll: Boolean
@@ -148,6 +154,7 @@ object Prefs {
         sp = p
         _autoLine = p.getBoolean("autoLine", true)
         _precache = p.getBoolean("precache", true)
+        _adFilter = p.getBoolean("adFilter", true)
         _dlMetered = p.getBoolean("dlMetered", false)
         _tvLinkEnabled = p.getBoolean("tvLinkEnabled", true)
         _searchAll = p.getBoolean("searchAll", true)

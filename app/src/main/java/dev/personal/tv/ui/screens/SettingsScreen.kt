@@ -205,6 +205,9 @@ fun SettingsScreen() {
             Row("预缓存", "播起来以后，后台把这集后面的部分和下一集存好，网慢也不卡；用流量时不存", leftMod("precache"), onClick = { Prefs.precache = !Prefs.precache }) { fg ->
                 Toggle(Prefs.precache, onLight = fg == Palette.Bg)
             }
+            Row("去广告规则", "默认开启：自动过滤片源 M3U8 切片广告与网页嗅探广告", leftMod("adFilter"), onClick = { Prefs.adFilter = !Prefs.adFilter }) { fg ->
+                Toggle(Prefs.adFilter, onLight = fg == Palette.Bg)
+            }
             Row("直播换台方向反转", "开启后：上键切下一台，下键切上一台", leftMod("liveInvert"), onClick = { Prefs.liveInvertZap = !Prefs.liveInvertZap }) { fg ->
                 Toggle(Prefs.liveInvertZap, onLight = fg == Palette.Bg)
             }

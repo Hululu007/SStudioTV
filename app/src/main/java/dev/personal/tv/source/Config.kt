@@ -83,6 +83,9 @@ data class ParseCfg(val name: String, val type: Int, val url: String, val header
     fun accepts(flag: String) = url.startsWith("http") && (flags.isEmpty() || flag in flags)
 }
 
+/** TVBox 去广告规则：匹配域名（为空表示全局）+ M3U8 时长或正则列表 */
+data class AdRule(val name: String, val hosts: List<String>, val regex: List<String>)
+
 data class TvConfig(
     val url: String,
     val spider: String?,
@@ -92,6 +95,7 @@ data class TvConfig(
     val flags: List<String>,
     val ads: List<String>,
     val lives: List<LiveCfg> = emptyList(),
+    val rules: List<AdRule> = emptyList(),
 )
 
 /** 直播源：url 指向 txt（「分组,#genre#」+「频道,地址」）或 m3u */
@@ -213,7 +217,24 @@ object ConfigLoader {
             flags = o.arr("flags").mapNotNull { runCatching { it.asString }.getOrNull() },
             ads = o.arr("ads").mapNotNull { runCatching { it.asString }.getOrNull() },
             lives = lives(url, o),
+            rules = adRules(o),
         )
+    }
+
+    private val DURATION_RULE = Regex("^\\d+(?:\\.\\d+)?$")
+    private val M3U8_AD_REGEX = Regex("#EXT|EXTINF|DISCONTINUITY|\\.ts|adjump|advert|guanggao", RegexOption.IGNORE_CASE)
+    private val NON_AD_RULE_NAME = Regex("嗅探|点击|點擊|proxy", RegexOption.IGNORE_CASE)
+    private val AD_RULE_NAME = Regex("广告|廣告|\\bad\\b", RegexOption.IGNORE_CASE)
+
+    /** 仅提取配置 `rules` 中的 M3U8 去广告规则（排除嗅探/点击/代理规则，防止误把嗅探关键词拿去切 M3U8） */
+    private fun adRules(o: JsonObject): List<AdRule> = o.arr("rules").mapNotNull { it.obj() }.mapNotNull { r ->
+        val name = r.str("name").orEmpty()
+        if (NON_AD_RULE_NAME.containsMatchIn(name)) return@mapNotNull null
+        val hosts = r.arr("hosts").mapNotNull { runCatching { it.asString }.getOrNull()?.trim()?.takeIf(String::isNotEmpty) }
+        val isAdNamed = AD_RULE_NAME.containsMatchIn(name)
+        val regex = r.arr("regex").mapNotNull { runCatching { it.asString }.getOrNull()?.trim()?.takeIf(String::isNotEmpty) }
+            .filter { p -> DURATION_RULE.matches(p) || M3U8_AD_REGEX.containsMatchIn(p) || isAdNamed }
+        if (regex.isEmpty()) null else AdRule(name, hosts, regex)
     }
 
     /**

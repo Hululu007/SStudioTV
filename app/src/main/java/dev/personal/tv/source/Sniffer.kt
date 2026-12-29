@@ -80,6 +80,7 @@ object Sniffer {
                     w.webViewClient = object : WebViewClient() {
                         /** 当前页面地址。shouldInterceptRequest 在后台线程，不能调 view.url（WebView 只能在主线程用，调了整个 App 崩） */
                         @Volatile var page = pageUrl
+                        private val blockedAds = dev.personal.tv.media.AdFilter.adHosts(ads)
 
                         override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                             if (url != null) page = url
@@ -91,7 +92,7 @@ object Sniffer {
                             }
                             val url = req.url.toString()
                             val host = req.url.host.orEmpty()
-                            if (ads.any { it.isNotBlank() && (host == it || host.endsWith(".$it")) }) {
+                            if (blockedAds.any { it.isNotBlank() && (host == it || host.endsWith(".$it")) }) {
                                 return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                             }
                             val matched = url != pageUrl && (isMedia(url) || (!notMedia.containsMatchIn(url) && isVideo?.invoke(url) == true))
