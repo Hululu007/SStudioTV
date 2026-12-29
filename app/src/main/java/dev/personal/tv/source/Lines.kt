@@ -280,19 +280,22 @@ object Lines {
     private val PANS = listOf(
         "夸克" to "夸克", "夸父" to "夸克", "quark" to "夸克",
         "百度" to "百度", "百渡" to "百度", "度盘" to "百度", "baidu" to "百度",
-        "UC" to "UC", "优汐" to "UC",
+        "优汐" to "UC",
         "阿里" to "阿里", "阿狸" to "阿里", "小雅" to "阿里",
         "115" to "115",
         "天翼" to "天翼", "天意" to "天翼", "189" to "天翼",
         "迅雷" to "迅雷", "雷盘" to "迅雷",
         "123" to "123",
-        "移动" to "移动", "139" to "移动",
+        "移动" to "移动", "和彩云" to "移动", "139" to "移动",
         "光鸭" to "光鸭",
+        "pikpak" to "PikPak",
     )
+    private val UC_FLAG = Regex("(?<![a-z])uc(?![a-z])", RegexOption.IGNORE_CASE)
 
     /** 识别线路属于哪家网盘（不是网盘线路返回 null） */
     fun panOf(flag: String): String? =
         PANS.firstOrNull { flag.contains(it.first, ignoreCase = it.first.length > 3) }?.second
+            ?: if (UC_FLAG.containsMatchIn(flag)) "UC" else null
 
     /**
      * 该网盘线路是否应按「未登录」降权：
@@ -565,9 +568,10 @@ object Lines {
             val api = Sites.get(ctx, cfg, s)
             fun ok(v: Vod) = Match.same(t.name, t.year, !t.isEpisodic, v.name, v.year) ||
                 (alt != null && Match.same(t.origName, t.year, !t.isEpisodic, v.name, v.year))
-            var hits = api.search(q).filter(::ok).take(2)
+            val maxHits = if (s.isPanSearch) 4 else 2
+            var hits = api.search(q).filter(::ok).take(maxHits)
             // 中文名搜不到、原名是英文的（很多站只收英文名，比如 UNSEEN）：拿原名再搜一次
-            if (hits.isEmpty() && alt != null) hits = api.search(alt).filter(::ok).take(2)
+            if (hits.isEmpty() && alt != null) hits = api.search(alt).filter(::ok).take(maxHits)
             hits.mapNotNull { v -> if (v.flags.isNotEmpty()) v else runCatching { api.detail(v.id) }.getOrNull() }
         }
         val limit = if (s.kind == SiteKind.JAR) 22_000L else 12_000L
@@ -599,7 +603,7 @@ object Lines {
             checked.flatMap { (v, sure) ->
                 v.flags.filter { f ->
                     // 电影普通源只要 ≤3 集（防误配成整部剧），但网盘分享目录常含 4K/HDR/国粤语等多版本文件，放宽到 ≤12
-                    val maxMovieFiles = if (panOf(f.name) != null) 12 else 3
+                    val maxMovieFiles = if (panOf(f.name) != null || s.isPanSearch) 12 else 3
                     f.episodes.isNotEmpty() && !(!t.isEpisodic && f.episodes.size > maxMovieFiles) &&
                         !(t.isEpisodic && f.episodes.size == 1 && (t.totalEps > 1 || t.airedEps > 1))
                 }.map { f ->

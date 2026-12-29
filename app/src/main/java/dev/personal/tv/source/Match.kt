@@ -20,14 +20,41 @@ object Match {
         return tens * 10 + ones
     }
 
-    /** 去掉括号里的东西、语言版本、清晰度标记、标点和空格，统一小写和半角 */
+    private val TRAILING_CJK_TAG = Regex(
+        "(?:[\\s._\\-/|+·]+)?(?:" +
+            "(?:更新至|更至|连载至|全)\\s*\\d+\\s*[集话期]?|" +
+            "(?:国语|粤语|普通话|台配|日语|英语|韩语|中字|中英|双语|简繁|内封|内嵌|特效|无水印)(?:中字|双语|字幕|版)?|" +
+            "(?:杜比视界|杜比|60帧|高码率?|高帧率?|臻彩|原画|原盘|蓝光|超清|高清|完整版|未删减版?|加长版|导演剪辑版|tv版|剧场版|典藏版|珍藏版)|" +
+            "(?:夸克|夸父|优汐|百度|百渡|度盘|阿里|阿狸|天翼|天意|迅雷|雷盘|移动|和彩云|光鸭)(?:网盘|云盘|盘|资源|分享)?|" +
+            "(?:115|123|139|189|uc)(?:网盘|云盘|盘)|" +
+            "(?:网盘|云盘)(?:资源|分享)?" +
+            ")$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TRAILING_LATIN_TAG = Regex(
+        "(?:[\\s._\\-/|+·]+|(?<=[^\\x00-\\x7F]))(?:" +
+            "4k|2160p|1080p|720p|480p|uhd|fhd|hd|hdr10\\+?|hdr|dv|dolby\\s*vision|60fps|remux|web-?dl|blu-?ray|bdrip|x265|x264|hevc|avc|h265|h264|10bit|aac|ddp|atmos|tc|ts|uc|quark|baidu|pikpak" +
+            ")$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TRAILING_YEAR = Regex("[\\s._\\-/|+·]+(19|20)\\d{2}$")
+
+    /** 去掉括号里的东西、语言版本、清晰度标记、网盘分享后缀、标点和空格，统一小写和半角 */
     fun norm(name: String): String {
         var s = name.trim()
             .map { c -> if (c in '！'..'～') (c - 0xFEE0) else if (c == '　') ' ' else c }.joinToString("")
             .lowercase()
-        s = s.replace(Regex("[\\[【(（].*?[\\]】)）]"), "")
-            .replace(Regex("(国语|粤语|普通话|台配|日语|英语|中字|双语)版?$"), "")
-            .replace(Regex("(hd|tc|ts|1080p|720p|4k|蓝光|超清|高清|完整版|未删减版?|tv版|剧场版)$"), "")
+        s = s.replace(Regex("[\\[【(（].*?[\\]】)）]"), " ").trim()
+        // 迭代剥离网盘分享常见尾部标签（如「庆余年 2024 全46集 4K HDR 杜比视界 夸克网盘」），但绝不把片名剥空
+        repeat(8) {
+            val next = s
+                .replace(TRAILING_CJK_TAG, "")
+                .replace(TRAILING_LATIN_TAG, "")
+                .replace(TRAILING_YEAR, "")
+                .trim()
+            if (next.isEmpty() || next == s) return@repeat
+            s = next
+        }
         return s.replace(Regex("[\\s\\p{P}\\p{S}·]"), "")
     }
 

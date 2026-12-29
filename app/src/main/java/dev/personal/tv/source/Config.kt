@@ -45,14 +45,22 @@ data class SiteCfg(
     }
 
     /**
-     * 不是影视站的原因（直播、音乐、听书、体育、儿歌、网盘搜索、配置页…），是影视站返回 null。
+     * 不是影视站的原因（直播、音乐、听书、体育、儿歌、配置页…），是影视站返回 null。
      * 大配置里这种站点能占一半：拿片名去搜只会白等、搜出不相干的东西，线路搜索不搜它们。
+     * 网盘搜索站（盘搜 / csp_So*）属于真实影视搜源渠道，不再屏蔽。
      * 只看名字和插件类名，猜错了可以在「设置 → 站点」里把它设成「优先」强制搜。
      */
     val notVideo: String? = run {
         val n = name.replace(Regex("[^\\p{L}\\p{N}]"), "")
         val a = api.removePrefix("csp_")
         NOT_VIDEO.firstOrNull { (_, words, apis) -> words.any { it in n } || apis.any { a.startsWith(it) } }?.first
+    }
+
+    /** 是否为网盘聚合搜索站（盘搜 / 易搜 / csp_So*），搜线路时允许保留更多匹配结果 */
+    val isPanSearch: Boolean = run {
+        val n = name.replace(Regex("[^\\p{L}\\p{N}]"), "")
+        val a = api.removePrefix("csp_")
+        PAN_SEARCH_WORDS.any { it in n } || PAN_SEARCH_APIS.any { a.startsWith(it, ignoreCase = true) }
     }
 
     private companion object {
@@ -63,9 +71,10 @@ data class SiteCfg(
             Triple("听书", listOf("听书", "有声", "小说", "漫画"), listOf("Book")),
             Triple("体育", listOf("体育", "球赛"), listOf("Sport")),
             Triple("课程", listOf("课堂", "教育", "教学", "学习"), emptyList()),
-            Triple("网盘搜索", listOf("盘搜", "网盘搜", "云盘搜"), listOf("So")),
             Triple("工具", listOf("配置", "设置", "推送", "我的网盘", "本地"), listOf("Push", "PanConfig", "FishConfig", "MyPan", "Config", "Local")),
         )
+        val PAN_SEARCH_WORDS = listOf("盘搜", "网盘搜", "云盘搜", "全盘", "易搜", "爱盘", "盘库", "盘迷")
+        val PAN_SEARCH_APIS = listOf("So", "YiSo", "PanSou", "PanSearch", "UpYun")
     }
 }
 
